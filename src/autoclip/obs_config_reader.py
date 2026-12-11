@@ -1,0 +1,143 @@
+"""Read the OBS WebSocket configuration and the selected OBS profile."""
+
+from __future__ import annotations
+
+import configparser
+import json
+import math
+import os
+from dataclasses import dataclass, field
+from functools import cache
+from pathlib import Path
+
+
+@dataclass(frozen=True)
+class ObsSettings:
+    server_enabled: bool | None = None
+    server_port: int | None = None
+    server_password: str | None = field(default=None, repr=False)
+    replay_buffer_seconds: float | None = None
+    recording_path: Path | None = None
+    profile: str | None = None
+
+
+def _read_ini(path: Path) -> configparser.ConfigParser | None:
+    ini = configparser.ConfigParser(interpolation=None, delimiters=("=",), strict=False)
+    try:
+        with path.open(encoding="utf-8-sig") as handle:
+            ini.read_file(handle)
+    except (OSError, ValueError, configparser.Error):
+        return None
+    return ini
+
+
+def _read_websocket(root: Path) -> tuple[bool | None, int | None, str | None]:
+    path = root / "plugin_config" / "obs-websocket" / "config.json"
+    try:
+        settings = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError, RecursionError):
+        return None, None, None
+    if not isinstance(settings, dict):
+        return None, None, None
+    enabled = settings.get("server_enabled")
+    port = settings.get("server_port")
+    password = settings.get("server_password")
+    return (
+        enabled if isinstance(enabled, bool) else None,
+        port if type(port) is int and 1 <= port <= 65535 else None,
+        password if isinstance(password, str) else None,
+    )
+
+
+def _find_profile(root: Path) -> tuple[str | None, configparser.ConfigParser | None]:
+    profiles = root / "basic" / "profiles"
+    try:
+        parent = profiles.resolve()
+        directories = sorted(profiles.iterdir(), key=lambda p: (p.name.casefold(), p.name))
+    except (OSError, RuntimeError):
+        return None, None
+
+    @cache
+    def read_profile(directory: Path) -> tuple[str, configparser.ConfigParser] | None:
+        path = directory / "basic.ini"
+        try:
+            if not path.resolve().is_relative_to(parent):
+                return None
+        except (OSError, RuntimeError):
+            return None
+        ini = _read_ini(path)
+        return None if ini is None else (ini.get("General", "Name", fallback=""), ini)
+
+    # Newer OBS versions moved [Basic] out of global.ini into user.ini.
+    for filename in ("user.ini", "global.ini"):
+        selector = _read_ini(root / filename)
+        if selector is None:
+            continue
+        wanted_dir = selector.get("Basic", "ProfileDir", fallback="").casefold()
+        label = selector.get("Basic", "Profile", fallback="")
+        if wanted_dir:
+            for directory in directories:
+                if directory.name.casefold() == wanted_dir and (profile := read_profile(directory)):
+                    name, ini = profile
+                    return name or label or directory.name, ini
+        if label:
+            wanted_name = label.casefold()
+            folder_match = None
+            for directory in directories:
+                if profile := read_profile(directory):
+                    name, ini = profile
+                    if wanted_name == name.casefold():
+                        return name, ini
+                    if folder_match is None and wanted_name == directory.name.casefold():
+                        folder_match = (name or directory.name, ini)
+            if folder_match is not None:
+                return folder_match
+
+    for directory in directories:
+        if profile := read_profile(directory):
+            name, ini = profile
+            return name or directory.name, ini
+    return None, None
+
+
+def _read_output(ini: configparser.ConfigParser | None) -> tuple[float | None, Path | None]:
+    if ini is None:
+        return None, None
+    mode = ini.get("Output", "Mode", fallback="").casefold()
+    if mode == "advanced":
+        section = "AdvOut"
+    elif mode == "simple" or ini.has_section("SimpleOutput"):
+        section = "SimpleOutput"
+    else:
+        section = "AdvOut"
+
+    if section == "SimpleOutput":
+        path_key = "FilePath"
+    elif ini.get("AdvOut", "RecType", fallback="").casefold() == "ffmpeg":
+        if ini.get("AdvOut", "FFOutputToFile", fallback="").casefold() not in {"true", "1"}:
+            return None, None  # FFmpeg URL output has no local recording or replay path.
+        path_key = "FFFilePath"
+    else:
+        path_key = "RecFilePath"
+    raw_path = ini.get(section, path_key, fallback="")
+    path = Path(raw_path) if raw_path and "\0" not in raw_path else None
+    try:
+        seconds = ini.getfloat(section, "RecRBTime", fallback=None)
+    except ValueError:
+        seconds = None
+    if seconds is not None and (not math.isfinite(seconds) or seconds <= 0):
+        seconds = None
+    return seconds, path
+
+
+def read_obs_config(root: Path | None = None) -> ObsSettings:
+    """Read available settings without changing OBS files or logging credentials."""
+    if root is None:
+        appdata = os.environ.get("APPDATA")
+        if not appdata:
+            return ObsSettings()
+        root = Path(appdata) / "obs-studio"
+    enabled, port, password = _read_websocket(root)
+    profile, ini = _find_profile(root)
+    seconds, path = _read_output(ini)
+    return ObsSettings(enabled, port, password, seconds, path, profile)

@@ -1,0 +1,22 @@
+"CS2 OBS AutoClip"
+{
+    "uri" "${uri}"
+    "timeout" "5.0"
+    "buffer" "0.1"
+    "throttle" "0.1"
+    "heartbeat" "15.0"
+    "auth"
+    {
+        "token" "${token}"
+    }
+    "data"
+    {
+        "provider" "1"
+        "map" "1"
+        "round" "1"
+        "player_id" "1"
+        "player_state" "1"
+        "player_weapons" "1"
+        "player_match_stats" "1"
+    }
+}

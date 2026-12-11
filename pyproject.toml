@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cs2-obs-autoclip"
+version = "0.1.0"
+description = "Event-driven CS2 highlights with OBS Replay Buffer"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["aiohttp>=3.9,<4", "websockets>=14,<18"]
+
+[project.scripts]
+autoclip = "autoclip.cli:main"
+
+[tool.setuptools]
+packages = ["autoclip", "autoclip._templates"]
+package-dir = {autoclip = "src/autoclip", "autoclip._templates" = "cfg"}
+
+[tool.setuptools.package-data]
+"autoclip._templates" = ["*.tpl"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+filterwarnings = ["error::ResourceWarning", "error::RuntimeWarning", "error::pytest.PytestUnraisableExceptionWarning"]
