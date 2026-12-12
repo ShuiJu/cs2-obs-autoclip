@@ -487,6 +487,10 @@ def _set_dpi_awareness() -> None:
     if sys.platform != "win32":
         return
     try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("CS2.OBS.AutoClip.GUI")
+    except (AttributeError, OSError):
+        pass
+    try:
         ctypes.windll.shcore.SetProcessDpiAwareness(2)
     except (AttributeError, OSError):
         try:
@@ -560,6 +564,12 @@ class AutoClipWindow:
         self.root.geometry(f"{self.px(900)}x{self.px(560)}")
         self.root.minsize(self.px(780), self.px(470))
         self.root.configure(bg="#12151C")
+        icon_file = Path(__file__).resolve().parents[2] / "assets" / "autoclip.ico"
+        if icon_file.is_file():
+            try:
+                self.root.iconbitmap(default=str(icon_file))
+            except tk.TclError:
+                pass
         _set_dark_titlebar(self.root)
         self.events: queue.Queue[tuple[str, Any]] = queue.Queue()
         script = Path(__file__).resolve().parents[2] / "Run-AutoClip.ps1"
