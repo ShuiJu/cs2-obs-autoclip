@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import hmac
 import logging
+from logging.handlers import RotatingFileHandler
 import os
 import shutil
 import signal
@@ -40,7 +41,8 @@ def _parser() -> argparse.ArgumentParser:
     probe.add_argument("--trigger-save", action="store_true", help="save one real replay in OBS")
     sim = commands.add_parser("simulate", help="send a warmup 5K and a live 4K to a running AutoClip service")
     sim.add_argument("--port", type=int, help="override the configured GSI port (default: 43120)")
-    run = commands.add_parser("run", help="start AutoClip in the foreground")
+    run = commands.add_parser("run", help="start AutoClip daemon")
+    run.add_argument("--log-file", type=Path, help="write rotating daemon logs to file")
     for subparser in (init, install, status, probe, sim, run):
         subparser.add_argument("--config", type=Path, default=Path("config.toml"))
     return parser
@@ -93,7 +95,11 @@ def _report_tuning(config: AppConfig, *, apply: bool) -> None:
     report = tune_process(config.system, apply=apply)
     for label, action in (("BelowNormal", report.priority), ("E-core affinity", report.affinity),
                           ("EcoQoS", report.eco_qos)):
-        print(f"{label}: {action.status} ({action.detail})")
+        line = f"{label}: {action.status} ({action.detail})"
+        if apply:
+            logging.info("%s", line)
+        elif sys.stdout is not None:
+            print(line)
 
 
 async def _status(config: AppConfig) -> int:
@@ -118,6 +124,13 @@ async def _status(config: AppConfig) -> int:
         print(f"FFmpeg: {ffmpeg or 'not found'}; FFprobe: {ffprobe or 'not found'}")
         if not (ffmpeg and ffprobe):
             print("Clips will be archived untrimmed. Set ffmpeg_path and ffprobe_path to enable trimming.")
+    try:
+        async with ClientSession(timeout=ClientTimeout(total=1.5)) as session:
+            async with session.get(f"http://{config.gsi.host}:{config.gsi.port}/healthz") as resp:
+                daemon_up = resp.status == 200
+    except (ClientError, OSError, TimeoutError):
+        daemon_up = False
+    print(f"AutoClip daemon ({config.gsi.host}:{config.gsi.port}): {'running' if daemon_up else 'stopped'}")
     settings = read_obs_config()
     if settings.replay_buffer_seconds is not None:
         print(f"OBS profile replay length: {settings.replay_buffer_seconds:g}s; AutoClip: {config.obs.replay_buffer_seconds:g}s")
@@ -203,9 +216,27 @@ async def _run(config: AppConfig) -> None:
             signal.signal(signal.SIGTERM, previous)
 
 
+def _configure_logging(log_file: Path | None) -> list[logging.Handler]:
+    handlers: list[logging.Handler] = []
+    if sys.stderr is not None:
+        handlers.append(logging.StreamHandler(sys.stderr))
+    if log_file is not None:
+        log_file.parent.mkdir(parents=True, exist_ok=True)
+        handlers.append(RotatingFileHandler(log_file, maxBytes=2 * 1024 * 1024, backupCount=2, encoding="utf-8"))
+    if not handlers:
+        handlers.append(logging.NullHandler())
+    formatter = logging.Formatter("%(asctime)s %(levelname)s %(message)s")
+    root = logging.getLogger()
+    root.setLevel(logging.INFO)
+    for handler in handlers:
+        handler.setFormatter(formatter)
+        root.addHandler(handler)
+    return handlers
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    added_handlers = _configure_logging(getattr(args, "log_file", None))
     try:
         if args.command == "init-config":
             _init_config(args)
@@ -230,6 +261,14 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         return 130
     except (ClientError, ObsError, ValueError, OSError) as error:
-        print(f"AutoClip: {error}", file=sys.stderr)
+        if sys.stderr is not None:
+            print(f"AutoClip: {error}", file=sys.stderr)
+        else:
+            logging.error("AutoClip: %s", error)
         return 1
+    finally:
+        root = logging.getLogger()
+        for handler in added_handlers:
+            root.removeHandler(handler)
+            handler.close()
     return 0

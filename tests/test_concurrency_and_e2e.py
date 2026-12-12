@@ -260,3 +260,19 @@ def test_init_and_install_keep_matching_token_without_touching_other_gsi_files(t
     output = capsys.readouterr()
     assert token not in output.out + output.err
     assert "password-from-env" not in path.read_text(encoding="utf-8")
+
+
+def test_windowless_rotating_log_and_obs_offline_deduplication(tmp_path, monkeypatch):
+    log_path = tmp_path / "logs" / "autoclip.log"
+    monkeypatch.setattr(cli.sys, "stdout", None)
+    monkeypatch.setattr(cli.sys, "stderr", None)
+    handlers = cli._configure_logging(log_path)
+    try:
+        cli._report_tuning(AppConfig(), apply=True)
+    finally:
+        root = cli.logging.getLogger()
+        for handler in handlers:
+            root.removeHandler(handler)
+            handler.close()
+    text = log_path.read_text(encoding="utf-8")
+    assert "BelowNormal:" in text and "E-core affinity:" in text

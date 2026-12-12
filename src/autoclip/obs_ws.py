@@ -353,11 +353,15 @@ class ObsClient:
     async def run(self) -> None:
         """Supervise one persistent connection until close() or cancellation."""
         failures = 0
+        warned_offline = False
         try:
             while not self._closed.is_set():
                 try:
                     session = await self._connect()
                     failures = 0
+                    if warned_offline:
+                        logger.info("Connected to OBS WebSocket; Replay Buffer ready")
+                        warned_offline = False
                     assert session.reader is not None
                     await asyncio.shield(session.reader)
                     error = session.error
@@ -367,7 +371,11 @@ class ObsClient:
                     break
                 delay = _RECONNECT_DELAYS[failures]
                 failures = min(failures + 1, len(_RECONNECT_DELAYS) - 1)
-                logger.warning("%s; reconnecting to OBS in %s s", error, delay)
+                if not warned_offline:
+                    logger.warning("%s; waiting for OBS in background (retrying every 1-10 s)", error)
+                    warned_offline = True
+                else:
+                    logger.debug("%s; reconnecting to OBS in %s s", error, delay)
                 try:
                     async with asyncio.timeout(delay):
                         await self._closed.wait()

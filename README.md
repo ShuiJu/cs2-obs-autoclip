@@ -20,7 +20,7 @@ AutoClip uses CS2's official Game State Integration (GSI) to save qualifying rou
 
 `init-config` reads local OBS settings to generate `config.toml` and a GSI token. Keep that file private. Set `OBS_WEBSOCKET_PASSWORD` to override the password in the file. `install-gsi` only writes `gamestate_integration_autoclip.cfg`; it does not change any other GSI config. If Steam discovery fails, pass `--cs2-cfg-dir '<Steam library>/steamapps/common/Counter-Strike Global Offensive/game/csgo/cfg'`.
 
-PowerShell alternative: `./Run-AutoClip.ps1` starts the service. Pass a subcommand, e.g. `./Run-AutoClip.ps1 status`, to run diagnostics. Without an editable install, install `aiohttp` and `websockets` and use `$env:PYTHONPATH = 'src'` before `python -m autoclip`.
+PowerShell launcher & persistent background daemon: `./Run-AutoClip.ps1 install-service` registers and starts a windowless Windows Scheduled Task (`CS2-OBS-AutoClip`, auto-starts at logon, 5-minute watchdog, auto-restarts on failure, logs to `logs/autoclip.log`) that stays running whether OBS or CS2 is open or closed and automatically reconnects whenever OBS starts. Use `./Run-AutoClip.ps1 start-bg`, `./Run-AutoClip.ps1 stop-bg`, `./Run-AutoClip.ps1 uninstall-service`, or `./Run-AutoClip.ps1 status` to manage or inspect it.
 
 ## Commands
 
@@ -33,7 +33,7 @@ All commands accept `--config <path>` after the subcommand. See `python -m autoc
 | `status` | Check Windows tuning, installed GSI token, media tools, OBS WebSocket connectivity and replay status. Does not start the buffer. |
 | `probe-obs [--trigger-save]` | Check OBS v5 connectivity. `--trigger-save` asks OBS to save a real replay and prints its path. |
 | `simulate [--port <port>]` | Send a fake warmup 5K and a live 4K/2HS with a spectator switch. With default rules only the live round saves a real replay; test when not playing. |
-| `run` | Listen on `127.0.0.1:43120` by default and run the capture and archival workers. |
+| `run [--log-file <path>]` | Listen on `127.0.0.1:43120` by default and run the capture and archival workers (`--log-file` enables 2 MiB rotating logs). |
 
 ## Clips and troubleshooting
 

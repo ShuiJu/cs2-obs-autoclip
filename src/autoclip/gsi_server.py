@@ -33,7 +33,7 @@ class GsiServer:
         runner = web.AppRunner(app, access_log=None, shutdown_timeout=2.0)
         try:
             await runner.setup()
-            await web.TCPSite(runner, self.config.host, self.config.port).start()
+            await web.TCPSite(runner, self.config.host, self.config.port, reuse_address=False).start()
             self.port = runner.addresses[0][1]
         except BaseException:
             await runner.cleanup()
