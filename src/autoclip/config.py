@@ -29,7 +29,7 @@ class ObsConfig:
 @dataclass(frozen=True)
 class RulesConfig:
     ignore_warmup: bool = True
-    allowed_modes: tuple[str, ...] = ("competitive", "premier", "wingman", "casual")
+    allowed_modes: tuple[str, ...] = ("competitive", "premier", "scrimcomp5v5", "wingman", "scrimcomp2v2", "casual")
     min_round_kills: int = 3
     wingman_min_round_kills: int = 2
     fast_double_kill_window_sec: float = 0.0

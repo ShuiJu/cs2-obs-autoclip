@@ -12,7 +12,7 @@ auto_start_replay_buffer = true
 
 [rules]
 ignore_warmup = true
-allowed_modes = ["competitive", "premier", "wingman", "casual"]
+allowed_modes = ["competitive", "premier", "scrimcomp5v5", "wingman", "scrimcomp2v2", "casual"]
 min_round_kills = 3
 wingman_min_round_kills = 2
 fast_double_kill_window_sec = 0.0    # 0 disables the quick-double rule

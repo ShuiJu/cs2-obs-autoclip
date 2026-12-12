@@ -32,22 +32,32 @@ class SaveDecision:
     reason: str
 
 
+_MODE_ALIASES = {
+    "scrimcomp2v2": "wingman",
+    "scrimcomp5v5": "premier",
+}
+
+
+def _canonical_mode(mode: str) -> str:
+    return _MODE_ALIASES.get(mode, mode)
+
+
 def should_save(ctx: RoundContext, rules: RulesConfig) -> bool:
     """Apply eligibility rules without considering save reservations."""
     if rules.ignore_warmup and ctx.map_phase == "warmup":
         return False
-    if rules.allowed_modes and ctx.map_mode not in rules.allowed_modes:
+    canonical = _canonical_mode(ctx.map_mode)
+    if rules.allowed_modes and ctx.map_mode not in rules.allowed_modes and canonical not in rules.allowed_modes:
         return False
     if rules.always_save_knife_or_zeus and ("KNIFE" in ctx.special_tags or "ZEUS" in ctx.special_tags):
         return True
-    threshold = rules.wingman_min_round_kills if ctx.map_mode == "wingman" else rules.min_round_kills
+    threshold = rules.wingman_min_round_kills if canonical == "wingman" else rules.min_round_kills
     if ctx.own_kills >= threshold:
         return True
     window = rules.fast_double_kill_window_sec
     return window > 0 and not ctx.timing_uncertain and any(
         later - earlier <= window for earlier, later in pairwise(ctx.kill_timestamps)
     )
-
 
 _EMPTY: Mapping[str, object] = {}
 _ROUND_PHASES = {"freezetime", "live", "over"}

@@ -208,6 +208,10 @@ def test_special_tags_from_active_weapon(weapon, weapon_type, tag):
 @pytest.mark.parametrize(("mode", "map_phase", "kills", "rules", "expected"), [
     ("wingman", "live", 2, RulesConfig(), True),
     ("wingman", "live", 1, RulesConfig(), False),
+    ("scrimcomp2v2", "live", 2, RulesConfig(allowed_modes=("wingman",)), True),
+    ("scrimcomp2v2", "live", 1, RulesConfig(allowed_modes=("wingman",)), False),
+    ("scrimcomp5v5", "live", 3, RulesConfig(allowed_modes=("premier",)), True),
+    ("custom", "live", 5, RulesConfig(), False),
     ("deathmatch", "live", 5, RulesConfig(), False),
     ("deathmatch", "live", 5, RulesConfig(allowed_modes=()), True),
     ("competitive", "warmup", 5, RulesConfig(), False),
