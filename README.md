@@ -34,6 +34,7 @@ All commands accept `--config <path>` after the subcommand. See `python -m autoc
 | `probe-obs [--trigger-save]` | Check OBS v5 connectivity. `--trigger-save` asks OBS to save a real replay and prints its path. |
 | `simulate [--port <port>]` | Send a fake warmup 5K and a live 4K/2HS with a spectator switch. With default rules only the live round saves a real replay; test when not playing. |
 | `run [--log-file <path>]` | Listen on `127.0.0.1:43120` by default and run the capture and archival workers (`--log-file` enables 2 MiB rotating logs). |
+| `gui` | Open the standard-library Windows dashboard. It polls daemon status and recent clips without blocking the window; use `python -m autoclip gui --config <path>` or `Open-AutoClip-GUI.cmd`. |
 
 ## Clips and troubleshooting
 

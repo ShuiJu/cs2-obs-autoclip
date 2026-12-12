@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Callable, ParamSpec, TypeVar
 
 from .config import AppConfig, OutputConfig
-from .state_machine import RoundContext
+from .state_machine import RoundContext, matching_reasons
 
 if os.name == "nt":
     import _winapi
@@ -226,10 +226,13 @@ def _unlink(path: Path) -> None:
         log.warning("Could not remove %s: %s", path, exc)
 
 
-def _append_metadata(target: Path, ctx: RoundContext, saved_at: float, window: TrimWindow | None) -> None:
+def _append_metadata(target: Path, ctx: RoundContext, saved_at: float, window: TrimWindow | None, rules) -> None:
     record = {
         "filename": target.name,
         "saved_at": saved_at,
+        "saved_at_iso": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "trigger_reason": ctx.trigger_reason,
+        "rule_reasons": matching_reasons(ctx, rules),
         "map_name": ctx.map_name,
         "map_mode": ctx.map_mode,
         "round_num": ctx.round_num,
@@ -273,7 +276,7 @@ class Clipper:
                 if remove_replay:
                     _unlink(replay)
                 if output.write_metadata_jsonl:
-                    _append_metadata(target, ctx, saved_at, window)
+                    _append_metadata(target, ctx, saved_at, window, self.config.rules)
 
             def move_replay() -> bool:
                 try:

@@ -30,6 +30,13 @@ function Test-AutoClipHealth {
     }
 }
 
+function Get-AutoClipToken {
+    if (-not (Test-Path -LiteralPath $configPath -PathType Leaf)) { return $null }
+    $match = Select-String -LiteralPath $configPath -Pattern '^auth_token\s*=\s*"([^"]+)"' | Select-Object -First 1
+    if ($match) { return $match.Matches[0].Groups[1].Value }
+    return $null
+}
+
 function Stop-AutoClipProcesses {
     $procs = Get-CimInstance Win32_Process -Filter "Name = 'python.exe' OR Name = 'pythonw.exe'" -ErrorAction SilentlyContinue |
         Where-Object { $_.CommandLine -match '-m\s+autoclip\s+run' }
@@ -38,26 +45,39 @@ function Stop-AutoClipProcesses {
     }
 }
 
+function Request-AutoClipShutdown {
+    $token = Get-AutoClipToken
+    if (-not $token) { return $false }
+    try {
+        $headers = @{ Authorization = "Bearer $token" }
+        $response = Invoke-RestMethod -Uri 'http://127.0.0.1:43120/control/shutdown' -Method Post -Headers $headers -Body '{}' -ContentType 'application/json' -TimeoutSec 4 -ErrorAction Stop
+        return [bool]$response.stopping
+    } catch { return $false }
+}
+
 function Start-AutoClipBackground {
+    $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    if ($null -ne $task -and $task.State -eq 'Disabled') {
+        Enable-ScheduledTask -TaskName $TaskName | Out-Null
+    }
     if (Test-AutoClipHealth) {
         Write-Host "AutoClip daemon is already running on http://127.0.0.1:43120/healthz"
         return
     }
-    $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
     if ($null -ne $task) {
         Start-ScheduledTask -TaskName $TaskName
     } else {
         $argList = @('-m', 'autoclip', 'run', '--config', $configPath, '--log-file', $logPath)
         Start-Process -FilePath $pythonw -ArgumentList $argList -WorkingDirectory $PSScriptRoot -WindowStyle Hidden | Out-Null
     }
-    for ($i = 0; $i -lt 25; $i++) {
+    for ($i = 0; $i -lt 20; $i++) {
         Start-Sleep -Milliseconds 200
         if (Test-AutoClipHealth) {
             Write-Host "AutoClip background daemon is active (http://127.0.0.1:43120/gsi -> $logPath)"
             return
         }
     }
-    throw "AutoClip daemon did not pass health check within 5s. Check $logPath"
+    throw "AutoClip daemon did not pass health check within 4s. Check $logPath"
 }
 
 $cmd = if ($args.Count -eq 0) { 'run' } else { $args[0] }
@@ -84,11 +104,16 @@ switch ($cmd) {
     'uninstall-service' {
         $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
         if ($null -ne $task) {
+            Disable-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue | Out-Null
+            Request-AutoClipShutdown | Out-Null
             Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
             Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
             Write-Host "Removed Scheduled Task '$TaskName'."
+        } else {
+            Request-AutoClipShutdown | Out-Null
         }
-        Stop-AutoClipProcesses
+        for ($i = 0; $i -lt 20 -and (Test-AutoClipHealth); $i++) { Start-Sleep -Milliseconds 200 }
+        if (Test-AutoClipHealth) { Stop-AutoClipProcesses }
         Write-Host "Stopped AutoClip background daemon."
         exit 0
     }
@@ -99,9 +124,11 @@ switch ($cmd) {
     'stop-bg' {
         $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
         if ($null -ne $task) {
-            Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+            Disable-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue | Out-Null
         }
-        Stop-AutoClipProcesses
+        Request-AutoClipShutdown | Out-Null
+        for ($i = 0; $i -lt 20 -and (Test-AutoClipHealth); $i++) { Start-Sleep -Milliseconds 200 }
+        if (Test-AutoClipHealth) { Stop-AutoClipProcesses }
         Write-Host "Stopped AutoClip background daemon."
         exit 0
     }

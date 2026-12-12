@@ -3,7 +3,7 @@ from dataclasses import replace
 import pytest
 
 from autoclip.config import ObsConfig, RulesConfig, TimingConfig
-from autoclip.state_machine import RoundContext, RoundStateMachine, should_save
+from autoclip.state_machine import RoundContext, RoundStateMachine, matching_reasons, should_save
 
 
 class Clock:
@@ -203,6 +203,49 @@ def test_special_tags_from_active_weapon(weapon, weapon_type, tag):
     assert decision.ctx.special_tags == {tag}
     assert decision.ctx.kill_weapons == [weapon]
     assert not should_save(decision.ctx, replace(RulesConfig(), always_save_knife_or_zeus=False))
+
+
+def test_round_reinitializes_weapon_snapshot_and_reason_gating():
+    _, fsm = machine(rules=RulesConfig(min_round_kills=1, always_save_knife_or_zeus=False))
+    fsm.ingest(snapshot("live", weapon="weapon_ak47"))
+    fsm.ingest(snapshot("live", 1, weapon="weapon_ak47"))
+    first = fsm.ingest(snapshot("over", 1, completed=1))
+    assert first is not None
+    assert "knife" not in matching_reasons(first.ctx, RulesConfig(always_save_knife_or_zeus=False))
+    fsm.ingest(snapshot("freezetime", completed=1))
+    fsm.ingest(snapshot("live", completed=1, weapon="weapon_knife_karambit"))
+    fsm.ingest(snapshot("live", 1, completed=1, weapon="weapon_knife_karambit"))
+    second = fsm.ingest(snapshot("over", 1, completed=2, weapon="weapon_knife_karambit"))
+    assert second is not None
+    _, fsm = machine(rules=RulesConfig(min_round_kills=1))
+    before = snapshot("live", weapon="weapon_awp")
+    before["player"]["weapons"]["current"]["ammo_clip"] = 5
+    before["player"]["weapons"]["awp"] = {"state": "holstered", "name": "weapon_awp", "ammo_clip": 5}
+    fsm.ingest(before)
+    after = snapshot("live", 1, weapon="weapon_knife_karambit")
+    after["player"]["weapons"]["current"]["ammo_clip"] = None
+    after["player"]["weapons"]["awp"] = {"state": "holstered", "name": "weapon_awp", "ammo_clip": 4}
+    assert fsm.ingest(after) is None
+    decision = fsm.ingest(snapshot("over", 1, completed=1, weapon="weapon_knife_karambit"))
+    assert decision is not None
+    assert decision.ctx.kill_weapons == ["weapon_awp"]
+    assert decision.ctx.special_tags == set()
+
+
+def test_ammo_delta_wins_over_post_kill_knife_switch():
+    _, fsm = machine(rules=RulesConfig(min_round_kills=1))
+    before = snapshot("live", weapon="weapon_awp")
+    before["player"]["weapons"]["current"]["ammo_clip"] = 5
+    before["player"]["weapons"]["awp"] = {"state": "holstered", "name": "weapon_awp", "ammo_clip": 5}
+    fsm.ingest(before)
+    after = snapshot("live", 1, weapon="weapon_knife_karambit")
+    after["player"]["weapons"]["current"]["ammo_clip"] = None
+    after["player"]["weapons"]["awp"] = {"state": "holstered", "name": "weapon_awp", "ammo_clip": 4}
+    assert fsm.ingest(after) is None
+    decision = fsm.ingest(snapshot("over", 1, completed=1, weapon="weapon_knife_karambit"))
+    assert decision is not None
+    assert decision.ctx.kill_weapons == ["weapon_awp"]
+    assert decision.ctx.special_tags == set()
 
 
 @pytest.mark.parametrize(("mode", "map_phase", "kills", "rules", "expected"), [

@@ -2,7 +2,7 @@
 
 import hmac
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 
 from aiohttp import web
 
@@ -14,7 +14,9 @@ def _invalid_constant(value: str) -> None:
 
 
 class GsiServer:
-    def __init__(self, config: GsiConfig, on_payload: Callable[[dict], None]) -> None:
+    def __init__(self, config: GsiConfig, on_payload: Callable[[dict], None], *,
+                 status: Callable[[], Mapping[str, object]] | None = None,
+                 on_shutdown: Callable[[], None] | None = None) -> None:
         if config.host != "127.0.0.1":
             raise ValueError("GSI must listen on 127.0.0.1")
         if not config.auth_token.strip() or config.auth_token == "auto":
@@ -22,6 +24,9 @@ class GsiServer:
         self.config = config
         self._token = config.auth_token.encode("utf-8")
         self._on_payload = on_payload
+        self._status = status
+        self._on_shutdown = on_shutdown
+        self._shutdown_requested = False
         self._runner: web.AppRunner | None = None
         self.port: int | None = None
 
@@ -29,7 +34,12 @@ class GsiServer:
         if self.port is not None:
             return self.port
         app = web.Application(client_max_size=1024 * 1024)
-        app.add_routes([web.post("/gsi", self._post), web.get("/healthz", self._health)])
+        app.add_routes([
+            web.post("/gsi", self._post),
+            web.get("/healthz", self._health),
+            web.get("/status", self._status_get),
+            web.post("/control/shutdown", self._shutdown),
+        ])
         runner = web.AppRunner(app, access_log=None, shutdown_timeout=2.0)
         try:
             await runner.setup()
@@ -67,3 +77,43 @@ class GsiServer:
 
     async def _health(self, request: web.Request) -> web.Response:
         return web.json_response({"ok": True})
+
+    @staticmethod
+    def _bearer(request: web.Request) -> str | None:
+        value = request.headers.get("Authorization", "")
+        scheme, separator, token = value.partition(" ")
+        return token if separator and scheme.lower() == "bearer" and token else None
+
+    def _authorized(self, request: web.Request, token: object = None) -> bool:
+        if token is None:
+            token = self._bearer(request)
+        return isinstance(token, str) and hmac.compare_digest(
+            token.encode("utf-8", errors="surrogatepass"), self._token
+        )
+
+    async def _status_get(self, request: web.Request) -> web.Response:
+        if not self._authorized(request):
+            return web.json_response({"error": "invalid token"}, status=403)
+        status = self._status() if self._status is not None else {"ok": True}
+        return web.json_response(status)
+
+    async def _shutdown(self, request: web.Request) -> web.Response:
+        bearer = self._bearer(request)
+        if bearer is not None:
+            token = bearer
+        else:
+            try:
+                payload = json.loads(await request.read(), parse_constant=_invalid_constant)
+            except (ValueError, RecursionError):
+                return web.json_response({"error": "invalid JSON"}, status=400)
+            if not isinstance(payload, dict):
+                return web.json_response({"error": "expected a JSON object"}, status=400)
+            auth = payload.get("auth")
+            token = auth.get("token") if isinstance(auth, dict) else payload.get("token")
+        if not self._authorized(request, token):
+            return web.json_response({"error": "invalid token"}, status=403)
+        if not self._shutdown_requested:
+            self._shutdown_requested = True
+            if self._on_shutdown is not None:
+                self._on_shutdown()
+        return web.json_response({"ok": True, "stopping": True})

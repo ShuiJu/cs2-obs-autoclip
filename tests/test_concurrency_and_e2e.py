@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import re
 from collections import Counter
 from dataclasses import replace
@@ -13,6 +14,7 @@ from autoclip.cli import main
 from autoclip.clipper import Clipper
 from autoclip.config import AppConfig, ConfigError, GsiConfig, ObsConfig, OutputConfig, TimingConfig, load_config
 from autoclip.service import AutoClipService
+from autoclip.gui import read_jsonl_incremental
 from autoclip.steam_locator import read_installed_token
 
 
@@ -69,6 +71,52 @@ def config(tmp_path, obs_port, *, tail=2.5):
 async def post(session, url, body):
     async with session.post(url, json=body) as response:
         return response.status
+
+
+
+
+def test_incremental_highlights_reader_tolerates_malformed_and_limits_records(tmp_path):
+    path = tmp_path / "highlights.jsonl"
+    path.write_text('{"filename":"a"}\nnot-json\n{"filename":"b"}\n', encoding="utf-8")
+    stat, records = read_jsonl_incremental(path, limit=1)
+    assert records == [{"filename": "b"}]
+    path.write_text('{"filename":"b"}\n{"filename":"c"}\n', encoding="utf-8")
+    stat2, records2 = read_jsonl_incremental(path, stat, records, limit=2)
+    assert records2 == [{"filename": "b"}, {"filename": "c"}]
+
+
+def test_authenticated_status_and_shutdown_control(tmp_path):
+    async def scenario():
+        obs = FakeObs(tmp_path)
+        obs.release_first.set()
+        async with serve(obs.handler, "127.0.0.1", 0) as server:
+            settings = config(tmp_path, server.sockets[0].getsockname()[1])
+            service = AutoClipService(settings)
+            try:
+                port = await service.start()
+                base = f"http://127.0.0.1:{port}"
+                async with ClientSession(timeout=ClientTimeout(total=3)) as session:
+                    async with session.get(base + "/status") as response:
+                        assert response.status == 403
+                    async with session.get(base + "/status", headers={"Authorization": "Bearer wrong"}) as response:
+                        assert response.status == 403
+                    async with session.get(base + "/status", headers={"Authorization": "Bearer test-token"}) as response:
+                        assert response.status == 200
+                        status = await response.json()
+                    assert status["ok"] is True
+                    assert status["pid"] == os.getpid()
+                    assert status["output_dir"] == str(settings.output.output_dir)
+                    async with session.post(base + "/control/shutdown", json={"auth": {"token": "wrong"}}) as response:
+                        assert response.status == 403
+                    async with session.post(base + "/control/shutdown", json={"auth": {"token": "test-token"}}) as response:
+                        assert response.status == 200
+                        assert await response.json() == {"ok": True, "stopping": True}
+                    await asyncio.wait_for(service.shutdown_requested.wait(), 1)
+            finally:
+                await service.stop(flush=False)
+
+    import os
+    asyncio.run(asyncio.wait_for(scenario(), 5), debug=True)
 
 
 def test_concurrent_posts_and_overlapping_rounds_archive_once_each(tmp_path):

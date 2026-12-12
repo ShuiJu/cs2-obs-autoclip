@@ -141,6 +141,8 @@ def test_untrimmed_output_collisions_and_metadata(job, ctx, monkeypatch):
         "filename": first.name, "map_name": "de_mirage", "map_mode": "competitive", "round_num": 2,
         "own_kills": 5, "own_hs_kills": 3, "kill_timestamps": ctx.kill_timestamps, "kill_weapons": ctx.kill_weapons,
         "special_tags": ["ACE", "KNIFE", "ZEUS"], "saved_at": SAVED_AT,
+        "saved_at_iso": "2026-12-12 03:50:12", "trigger_reason": "round_end",
+        "rule_reasons": ["ace", "knife", "zeus"],
         "trim_mode": "none", "trim_start_sec": None, "trim_end_sec": None,
     }
 

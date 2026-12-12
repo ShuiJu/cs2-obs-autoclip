@@ -90,6 +90,16 @@ class ObsClient:
         self._ids = count(1)
         self._capture: _Capture | None = None
         self._reconnect_quarantine_until: float | None = None
+        self._replay_buffer_active = False
+
+    @property
+    def connected(self) -> bool:
+        session = self._session
+        return session is not None and session.socket.state is State.OPEN and session.error is None
+
+    @property
+    def replay_buffer_active(self) -> bool:
+        return self._replay_buffer_active
 
     async def __aenter__(self) -> "ObsClient":
         await self.connect()
@@ -231,7 +241,12 @@ class ObsClient:
         try:
             async with asyncio.timeout(timeout):
                 session = await self._connected_session()
-                return await self._request(session, request_type, request_data)
+                response = await self._request(session, request_type, request_data)
+                if request_type == "GetReplayBufferStatus":
+                    active = response.get("outputActive")
+                    if type(active) is bool:
+                        self._replay_buffer_active = active
+                return response
         except TimeoutError as error:
             raise ObsError(f"Timed out waiting for OBS {request_type}") from error
 
@@ -271,6 +286,7 @@ class ObsClient:
         active = status.get("outputActive")
         if type(active) is not bool:
             raise ObsError("OBS GetReplayBufferStatus did not report outputActive")
+        self._replay_buffer_active = active
         return active
 
     async def _start_replay(self, session: _Session) -> None:
@@ -337,6 +353,7 @@ class ObsClient:
         if session.reader is not None:
             await asyncio.shield(session.reader)
         self._session = None
+        self._replay_buffer_active = False
 
     async def close(self) -> None:
         """Stop reconnecting and wait for the socket and its reader to close."""
@@ -349,6 +366,7 @@ class ObsClient:
                 await self._disconnect(self._session)
             self._capture = None
             self._reconnect_quarantine_until = None
+            self._replay_buffer_active = False
 
     async def run(self) -> None:
         """Supervise one persistent connection until close() or cancellation."""

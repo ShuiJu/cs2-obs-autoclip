@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import os
 import time
 from collections.abc import Callable
 from copy import deepcopy
@@ -34,7 +35,6 @@ class AutoClipService:
         self._obs = obs if obs is not None else ObsClient(config.obs)
         self._clipper = clipper if clipper is not None else Clipper(config)
         self._state = RoundStateMachine(config.rules, config.timing, config.obs, clock=clock)
-        self.gsi = GsiServer(config.gsi, self._on_payload)
         self._timers: dict[int, tuple[asyncio.TimerHandle, SaveDecision]] = {}
         self._submitted: RoundContext | None = None
         self._saves: asyncio.Queue[SaveDecision] = asyncio.Queue()
@@ -42,12 +42,26 @@ class AutoClipService:
         self._tasks: tuple[asyncio.Task, ...] = ()
         self._lifecycle = asyncio.Lock()
         self._stopping = False
+        self._started_at: float | None = None
+        self._gsi_packets = 0
+        self._last_gsi_at: float | None = None
+        self._current_map = ""
+        self._current_mode = ""
+        self._current_phase = ""
+        self._current_round: int | None = None
+        self._current_kills = 0
+        self._saved_clips_session = 0
+        self._output_dir = config.output.output_dir
+        self.shutdown_requested = asyncio.Event()
+        self.gsi = GsiServer(config.gsi, self._on_payload, status=self.status, on_shutdown=self._request_shutdown)
 
     async def start(self) -> int:
         async with self._lifecycle:
             if self._stopping:
                 raise RuntimeError("An AutoClipService cannot restart after shutdown")
             port = await self.gsi.start()
+            if self._started_at is None:
+                self._started_at = self._clock()
             if not self._tasks:
                 self._tasks = (asyncio.create_task(self._obs.run(), name="autoclip-obs"),
                                asyncio.create_task(self._save_worker(), name="autoclip-save"),
@@ -98,8 +112,65 @@ class AutoClipService:
                             queue.task_done()
                     await self._obs.close()
 
+    def _request_shutdown(self) -> None:
+        if not self.shutdown_requested.is_set():
+            self.shutdown_requested.set()
+
+    def status(self) -> dict[str, object]:
+        now = self._clock()
+        started = self._started_at
+        return {
+            "ok": True,
+            "pid": os.getpid(),
+            "uptime_sec": max(0.0, now - started) if started is not None else 0.0,
+            "obs_connected": bool(getattr(self._obs, "connected", False)),
+            "replay_buffer_active": bool(getattr(self._obs, "replay_buffer_active", False)),
+            "gsi_packets": self._gsi_packets,
+            "last_gsi_age_sec": (max(0.0, now - self._last_gsi_at)
+                                  if self._last_gsi_at is not None else None),
+            "current_map": self._current_map,
+            "current_mode": self._current_mode,
+            "current_phase": self._current_phase,
+            "current_round": self._current_round,
+            "current_kills": self._current_kills,
+            "saved_clips_session": self._saved_clips_session,
+            "output_dir": str(self._output_dir),
+        }
+
     def _on_payload(self, payload: dict) -> None:
-        if self._stopping or (decision := self._state.ingest(payload)) is None:
+        self._gsi_packets += 1
+        self._last_gsi_at = self._clock()
+        map_state = payload.get("map")
+        if isinstance(map_state, dict):
+            name = map_state.get("name")
+            mode = map_state.get("mode")
+            phase = map_state.get("phase")
+            if isinstance(name, str):
+                self._current_map = name
+            if isinstance(mode, str):
+                self._current_mode = mode
+            if isinstance(phase, str):
+                self._current_phase = phase
+            round_number = map_state.get("round")
+            if type(round_number) is int and round_number > 0:
+                self._current_round = round_number
+        round_state = payload.get("round")
+        if isinstance(round_state, dict) and isinstance(round_state.get("phase"), str):
+            self._current_phase = round_state["phase"]
+        provider = payload.get("provider")
+        player = payload.get("player")
+        if isinstance(provider, dict) and isinstance(player, dict) and provider.get("steamid") == player.get("steamid"):
+            state = player.get("state")
+            if isinstance(state, dict) and type(state.get("round_kills")) is int and state["round_kills"] >= 0:
+                self._current_kills = state["round_kills"]
+        decision = self._state.ingest(payload)
+        live = self._state.live_status()
+        self._current_map = str(live["current_map"] or self._current_map)
+        self._current_mode = str(live["current_mode"] or self._current_mode)
+        self._current_phase = str(live["current_phase"] or self._current_phase)
+        self._current_round = live["current_round"] if type(live["current_round"]) is int else self._current_round
+        self._current_kills = live["current_kills"] if type(live["current_kills"]) is int else self._current_kills
+        if self._stopping or decision is None:
             return
         if self._submitted is decision.ctx:
             return
@@ -140,6 +211,7 @@ class AutoClipService:
             except (OSError, ValueError) as error:
                 logger.error("Could not archive %s: %s", replay, error)
             else:
+                self._saved_clips_session += 1
                 logger.info("Saved %s", path)
             finally:
                 self._replays.task_done()

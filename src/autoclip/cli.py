@@ -43,7 +43,8 @@ def _parser() -> argparse.ArgumentParser:
     sim.add_argument("--port", type=int, help="override the configured GSI port (default: 43120)")
     run = commands.add_parser("run", help="start AutoClip daemon")
     run.add_argument("--log-file", type=Path, help="write rotating daemon logs to file")
-    for subparser in (init, install, status, probe, sim, run):
+    gui = commands.add_parser("gui", help="open the Windows dashboard")
+    for subparser in (init, install, status, probe, sim, run, gui):
         subparser.add_argument("--config", type=Path, default=Path("config.toml"))
     return parser
 
@@ -206,7 +207,14 @@ async def _run(config: AppConfig) -> None:
     try:
         port = await service.start()
         logging.info("Listening for GSI on http://%s:%d/gsi", config.gsi.host, port)
-        await stopped.wait()
+        stop_tasks = (asyncio.create_task(stopped.wait()),
+                      asyncio.create_task(service.shutdown_requested.wait()))
+        try:
+            await asyncio.wait(stop_tasks, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for task in stop_tasks:
+                task.cancel()
+            await asyncio.gather(*stop_tasks, return_exceptions=True)
     finally:
         try:
             await service.stop()
@@ -241,6 +249,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "init-config":
             _init_config(args)
             return 0
+        if args.command == "gui":
+            from .gui import run_gui
+            return run_gui(args.config)
         config = load_config(args.config)
         if args.command == "install-gsi":
             directory = args.cs2_cfg_dir or find_cs2_cfg_dir()

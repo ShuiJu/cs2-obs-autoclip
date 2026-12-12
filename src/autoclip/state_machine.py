@@ -23,6 +23,7 @@ class RoundContext:
     timing_uncertain: bool = False
     round_ended_at: float | None = None
     kill_weapons: list[str | None] = field(default_factory=list)
+    trigger_reason: str = "round_end"
 
 
 @dataclass(frozen=True)
@@ -58,6 +59,27 @@ def should_save(ctx: RoundContext, rules: RulesConfig) -> bool:
     return window > 0 and not ctx.timing_uncertain and any(
         later - earlier <= window for earlier, later in pairwise(ctx.kill_timestamps)
     )
+
+
+def matching_reasons(ctx: RoundContext, rules: RulesConfig) -> list[str]:
+    """Return stable, user-facing rule names that explain a qualifying context."""
+    reasons: list[str] = []
+    canonical = _canonical_mode(ctx.map_mode)
+    threshold = rules.wingman_min_round_kills if canonical == "wingman" else rules.min_round_kills
+    if ctx.own_kills >= 5:
+        reasons.append("ace")
+    elif ctx.own_kills >= threshold:
+        reasons.append("multi_kill")
+    window = rules.fast_double_kill_window_sec
+    if window > 0 and not ctx.timing_uncertain and any(
+        later - earlier <= window for earlier, later in pairwise(ctx.kill_timestamps)
+    ):
+        reasons.append("fast_double")
+    if "KNIFE" in ctx.special_tags and rules.always_save_knife_or_zeus:
+        reasons.append("knife")
+    if "ZEUS" in ctx.special_tags and rules.always_save_knife_or_zeus:
+        reasons.append("zeus")
+    return reasons
 
 _EMPTY: Mapping[str, object] = {}
 _ROUND_PHASES = {"freezetime", "live", "over"}
@@ -108,6 +130,17 @@ class RoundStateMachine:
         self._round_number_known = False
         self._save_deadline: float | None = None
         self._saw_own_kills = False
+        self._previous_weapons: dict[str, tuple[bool, int | None, bool]] = {}
+
+    def live_status(self) -> dict[str, object]:
+        ctx = self._ctx
+        return {
+            "current_map": ctx.map_name if ctx else self._map_name,
+            "current_mode": ctx.map_mode if ctx else self._map_mode,
+            "current_phase": self._phase,
+            "current_round": ctx.round_num if ctx else None,
+            "current_kills": ctx.own_kills if ctx else 0,
+        }
 
     def ingest(self, payload: Mapping[str, object]) -> SaveDecision | None:
         now = self._clock()
@@ -197,6 +230,7 @@ class RoundStateMachine:
         self._ctx = ctx
         self._save_deadline = None
         self._saw_own_kills = False
+        self._previous_weapons.clear()
         return ctx
 
     def _close_round(self, ctx: RoundContext, now: float) -> SaveDecision | None:
@@ -209,6 +243,7 @@ class RoundStateMachine:
 
     def _reserve(self, ctx: RoundContext, now: float, delay: float, reason: str) -> SaveDecision:
         ctx.saved_for_round = True
+        ctx.trigger_reason = reason
         self._save_deadline = now + delay
         return SaveDecision(ctx, delay, reason)
 
@@ -237,21 +272,45 @@ class RoundStateMachine:
             else:
                 ctx.kill_timestamps.extend([now] * delta)
                 ctx.kill_weapons.extend([None] * (delta - 1))
-                ctx.kill_weapons.append(self._active_weapon(ctx, player))
+                ctx.kill_weapons.append(self._kill_weapon(ctx, player))
             if kills >= 5:
                 ctx.special_tags.add("ACE")
         self._saw_own_kills = True
+        self._previous_weapons = self._weapon_snapshot(player)
 
     @staticmethod
-    def _active_weapon(ctx: RoundContext, player: Mapping[str, object]) -> str | None:
+    def _weapon_snapshot(player: Mapping[str, object]) -> dict[str, tuple[bool, int | None, bool]]:
+        snapshot: dict[str, tuple[bool, int | None, bool]] = {}
         for value in _mapping(player.get("weapons")).values():
             weapon = _mapping(value)
-            if weapon.get("state") != "active":
-                continue
             name = _string(weapon.get("name"))
-            if name == "weapon_taser":
-                ctx.special_tags.add("ZEUS")
-            elif name.startswith(("weapon_knife", "weapon_bayonet")) or weapon.get("type") == "Knife":
-                ctx.special_tags.add("KNIFE")
-            return name or None
-        return None
+            if not name:
+                continue
+            ammo = weapon.get("ammo_clip")
+            is_active = weapon.get("state") == "active"
+            is_knife = name.startswith(("weapon_knife", "weapon_bayonet")) or weapon.get("type") == "Knife"
+            value = (is_active, ammo if type(ammo) is int and ammo >= 0 else None, is_knife)
+            if name not in snapshot or is_active:
+                snapshot[name] = value
+        return snapshot
+
+    def _kill_weapon(self, ctx: RoundContext, player: Mapping[str, object]) -> str | None:
+        """Identify the weapon at the kill, rather than a later switched weapon."""
+        current = self._weapon_snapshot(player)
+        decremented = [
+            name for name, (active, ammo, _) in current.items()
+            if ammo is not None
+            and (previous := self._previous_weapons.get(name, (False, None, False)))[1] is not None
+            and previous[0]
+            and ammo < previous[1]
+        ]
+        name = decremented[0] if decremented else None
+        if name is None:
+            has_ammo_telemetry = any(ammo is not None for _, ammo, _ in current.values())
+            name = next((weapon_name for weapon_name, (active, _, is_knife) in current.items()
+                         if active and (not has_ammo_telemetry or is_knife or weapon_name == "weapon_taser")), None)
+        if name == "weapon_taser":
+            ctx.special_tags.add("ZEUS")
+        elif name and current.get(name, (False, None, False))[2]:
+            ctx.special_tags.add("KNIFE")
+        return name
