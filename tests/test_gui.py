@@ -16,7 +16,15 @@ from autoclip.gui import (
     format_save_reason,
     format_saved_time,
     read_jsonl_incremental,
+    _pending_clip_text,
 )
+
+
+def test_queue_state_copy_is_separate_and_hides_empty_queue():
+    assert _pending_clip_text({"pending_clips": 0}) == ""
+    assert _pending_clip_text({"pending_clips": 3, "clip_deferred": True}) == "3 段待剪辑 · 退出 CS2 后开始"
+    assert _pending_clip_text({"pending_clips": 2, "clip_processing": True, "clip_deferred": True}) == "正在无损剪辑 · 剩余 2 段"
+    assert _pending_clip_text({"pending_clips": 1}) == "准备无损剪辑 · 共 1 段"
 
 
 def test_format_saved_time_prefers_iso_filename_mtime_epoch_and_rejects_monotonic(tmp_path):
@@ -107,18 +115,46 @@ def test_daemon_controller_uses_two_second_poll_and_healthz_compatibility(tmp_pa
     assert event[1]["status"] == {"legacy_healthz": True}
 
 
-def test_daemon_controller_start_stop_waits_for_script(tmp_path):
+def test_daemon_controller_start_stop_bypasses_powershell_and_waits_by_pid(tmp_path):
     config = AppConfig()
     script = tmp_path / "Run-AutoClip.ps1"
     script.write_text("", encoding="utf-8")
     controller = DaemonController(config, script, __import__("queue").Queue())
     controller.config_path = tmp_path / "config.toml"
-    with patch("autoclip.gui.subprocess.run") as run, patch.object(controller, "_poll") as poll:
+
+    class FakeProc:
+        pid = 42424
+
+        def poll(self):
+            return None
+
+        def wait(self, timeout=None):
+            return 0
+
+    responses = iter([
+        (0, {}),
+        (200, {"ok": True, "pid": 42424}),
+        (200, {"ok": True, "stopping": True}),
+    ])
+    with (
+        patch.object(controller, "_request", side_effect=lambda suffix, method="GET", **kw: next(responses)) as req,
+        patch.object(controller, "_spawn_daemon", return_value=FakeProc()) as spawn,
+        patch.object(controller, "_sync_scheduled_task", return_value=FakeProc()) as sync_task,
+        patch("autoclip.gui._wait_pid_exit", return_value=True) as wait_pid,
+        patch("autoclip.gui.read_jsonl_incremental", return_value=((1, 1), [])),
+    ):
         controller._start()
         controller._stop()
-    assert run.call_count == 2
-    assert all(call.kwargs["timeout"] == 8 for call in run.call_args_list)
-    assert poll.call_count == 2
+
+    assert spawn.call_count == 1
+    assert [call.kwargs["enabled"] for call in sync_task.call_args_list] == [True, False]
+    wait_pid.assert_called_once_with(42424, timeout=3.0)
+    assert req.call_count == 3
+    events = []
+    while not controller.events.empty():
+        events.append(controller.events.get_nowait())
+    snapshots = [payload for kind, payload in events if kind == "snapshot"]
+    assert [snap["online"] for snap in snapshots] == [True, False]
 
 
 @pytest.mark.skipif(os.name != "nt" and not os.environ.get("DISPLAY"), reason="Tk display unavailable")
@@ -128,6 +164,11 @@ def test_real_window_states_geometry_selection_and_cleanup(tmp_path):
     try:
         assert window.root.title() == "CS2 高光自动回放"
         assert window.root.minsize() == (window.px(780), window.px(470))
+        window.root.geometry(f"{window.px(780)}x{window.px(470)}")
+        window.root.update_idletasks()
+        fixed_width = sum(window.table.column(name, "width") for name in ("time", "map_round", "duration"))
+        assert window.table.column("duration", "width") >= window.table.column("duration", "minwidth")
+        assert fixed_width + window.table.column("reason", "width") <= window.table.winfo_width()
         window._snapshot({"online": False, "status": {}, "json_state": (1, 1), "records": []})
         window.root.update_idletasks()
         assert window.empty_label.winfo_ismapped()

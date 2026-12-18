@@ -116,4 +116,4 @@ class GsiServer:
             self._shutdown_requested = True
             if self._on_shutdown is not None:
                 self._on_shutdown()
-        return web.json_response({"ok": True, "stopping": True})
+        return web.json_response({"ok": True, "stopping": True}, headers={"Connection": "close"})

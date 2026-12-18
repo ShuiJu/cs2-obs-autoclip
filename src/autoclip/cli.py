@@ -44,8 +44,12 @@ def _parser() -> argparse.ArgumentParser:
     run = commands.add_parser("run", help="start AutoClip daemon")
     run.add_argument("--log-file", type=Path, help="write rotating daemon logs to file")
     gui = commands.add_parser("gui", help="open the Windows dashboard")
+    default_config = Path("config.toml")
+    if getattr(sys, "frozen", False):
+        app_data = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+        default_config = app_data / "CS2-OBS-AutoClip" / "config.toml"
     for subparser in (init, install, status, probe, sim, run, gui):
-        subparser.add_argument("--config", type=Path, default=Path("config.toml"))
+        subparser.add_argument("--config", type=Path, default=default_config)
     return parser
 
 
@@ -244,13 +248,22 @@ def _configure_logging(log_file: Path | None) -> list[logging.Handler]:
 
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
-    added_handlers = _configure_logging(getattr(args, "log_file", None))
+    frozen = getattr(sys, "frozen", False)
+    added_handlers = []
     try:
+        if frozen:
+            args.config = args.config.resolve()
+            if args.command in {"gui", "init-config"}:
+                args.config.parent.mkdir(parents=True, exist_ok=True)
+            os.chdir(args.config.parent)
+        added_handlers = _configure_logging(getattr(args, "log_file", None))
         if args.command == "init-config":
             _init_config(args)
             return 0
         if args.command == "gui":
             from .gui import run_gui
+            if frozen and not args.config.exists():
+                _init_config(argparse.Namespace(config=args.config, force=False, ffmpeg_dir=None))
             return run_gui(args.config)
         config = load_config(args.config)
         if args.command == "install-gsi":
@@ -272,7 +285,10 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         return 130
     except (ClientError, ObsError, ValueError, OSError) as error:
-        if sys.stderr is not None:
+        if frozen and args.command == "gui":
+            from tkinter import messagebox
+            messagebox.showerror("CS2 高光自动回放", str(error))
+        elif sys.stderr is not None:
             print(f"AutoClip: {error}", file=sys.stderr)
         else:
             logging.error("AutoClip: %s", error)

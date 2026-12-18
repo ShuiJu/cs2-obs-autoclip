@@ -60,6 +60,8 @@ class SystemConfig:
     below_normal_priority: bool = True
     bind_to_ecores: bool = True
     eco_qos: bool = False
+    cs2_process_name: str = "cs2.exe"
+    cs2_poll_interval_sec: float = 2.0
 
 
 @dataclass(frozen=True)
@@ -130,6 +132,10 @@ def _load(path: Path) -> AppConfig:
         raise ConfigError("Phase 1 requires timing.trigger_on_round_end = true")
     if config.output.trim_mode not in {"none", "full_round", "kills_window"}:
         raise ConfigError("output.trim_mode must be none, full_round, or kills_window")
+    if not config.system.cs2_process_name.strip():
+        raise ConfigError("system.cs2_process_name must not be blank")
+    if config.system.cs2_poll_interval_sec <= 0:
+        raise ConfigError("system.cs2_poll_interval_sec must be positive")
     return config
 
 

@@ -13,6 +13,7 @@ from autoclip import cli
 from autoclip.cli import main
 from autoclip.clipper import Clipper
 from autoclip.config import AppConfig, ConfigError, GsiConfig, ObsConfig, OutputConfig, TimingConfig, load_config
+from autoclip.cs2_detector import Cs2ExitGate, ProcessDetector, Win32ProcessDetector
 from autoclip.service import AutoClipService
 from autoclip.gui import read_jsonl_incremental
 from autoclip.steam_locator import read_installed_token
@@ -62,9 +63,29 @@ class FakeObs:
                                                        "eventData": {"savedReplayPath": str(path)}}}))
 
 
-def config(tmp_path, obs_port, *, tail=2.5):
+class FakeProcessDetector(ProcessDetector):
+    def __init__(self, running=False):
+        self.running = running
+
+    def is_running(self):
+        return self.running
+
+
+class FakeClipper:
+    def __init__(self):
+        self.calls = []
+        self.called = asyncio.Event()
+
+    async def process(self, replay, ctx, saved_at):
+        self.calls.append((replay, ctx, saved_at))
+        self.called.set()
+        return replay
+
+
+def config(tmp_path, obs_port, *, tail=2.5, poll=2.0):
     return AppConfig(gsi=GsiConfig(port=0, auth_token="test-token"), obs=ObsConfig(port=obs_port),
                      timing=TimingConfig(post_round_tail_sec=tail),
+                     system=replace(AppConfig().system, cs2_poll_interval_sec=poll),
                      output=OutputConfig(output_dir=tmp_path / "highlights", trim_mode="none"))
 
 
@@ -73,6 +94,41 @@ async def post(session, url, body):
         return response.status
 
 
+
+
+def test_cs2_gate_releases_a_batch_once_and_non_windows_detector_is_safe(monkeypatch):
+    async def scenario():
+        detector = FakeProcessDetector(running=True)
+        gate = Cs2ExitGate(detector, interval=0.01)
+        await gate.start()
+        permit = gate.defer()
+        assert permit is not None
+        detector.running = False
+        await asyncio.sleep(0.03)
+        await gate.wait(permit)
+        detector.running = True
+        await asyncio.sleep(0.03)
+        assert gate.defer() is not None
+        await gate.close()
+
+    asyncio.run(asyncio.wait_for(scenario(), 1), debug=True)
+    monkeypatch.setattr("autoclip.cs2_detector.os.name", "posix")
+    assert Win32ProcessDetector().is_running() is False
+
+
+def test_detector_exception_is_safe_fallback():
+    class BrokenDetector(ProcessDetector):
+        def is_running(self):
+            raise OSError("test failure")
+
+    async def scenario():
+        gate = Cs2ExitGate(BrokenDetector(), interval=0.01)
+        await gate.start()
+        assert gate.cs2_running is False
+        assert gate.defer() is None
+        await gate.close()
+
+    asyncio.run(asyncio.wait_for(scenario(), 1), debug=True)
 
 
 def test_incremental_highlights_reader_tolerates_malformed_and_limits_records(tmp_path):
@@ -84,6 +140,36 @@ def test_incremental_highlights_reader_tolerates_malformed_and_limits_records(tm
     stat2, records2 = read_jsonl_incremental(path, stat, records, limit=2)
     assert records2 == [{"filename": "b"}, {"filename": "c"}]
 
+
+
+def test_save_is_immediate_but_clip_waits_for_cs2_exit(tmp_path):
+    async def scenario():
+        obs = FakeObs(tmp_path)
+        obs.release_first.set()
+        detector = FakeProcessDetector(running=True)
+        clipper = FakeClipper()
+        async with serve(obs.handler, "127.0.0.1", 0) as server:
+            settings = config(tmp_path, server.sockets[0].getsockname()[1], tail=0, poll=0.01)
+            service = AutoClipService(settings, clipper=clipper, cs2_detector=detector)
+            try:
+                url = f"http://127.0.0.1:{await service.start()}/gsi"
+                await obs.ready.wait()
+                async with ClientSession(timeout=ClientTimeout(total=3)) as session:
+                    assert await post(session, url, payload("live", 0)) == 200
+                    assert await post(session, url, payload("over", 1, 4, 2)) == 200
+                await asyncio.wait_for(obs.first_save.wait(), 1)
+                await asyncio.sleep(0.03)
+                assert not clipper.calls
+                assert service.status()["pending_clips"] == 1
+                assert service.status()["clip_deferred"] is True
+                detector.running = False
+                await asyncio.wait_for(clipper.called.wait(), 1)
+                assert len(clipper.calls) == 1
+                assert service.status()["pending_clips"] == 0
+            finally:
+                await service.stop(flush=False)
+
+    asyncio.run(asyncio.wait_for(scenario(), 3), debug=True)
 
 def test_authenticated_status_and_shutdown_control(tmp_path):
     async def scenario():

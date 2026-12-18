@@ -23,7 +23,8 @@ from typing import Any
 import urllib.error
 import urllib.request
 
-from .config import AppConfig, RulesConfig, load_config
+from .config import AppConfig, RulesConfig, ensure_auth_token, load_config
+from .steam_locator import find_cs2_cfg_dir, install_gsi
 
 
 _MAP_NAMES = {
@@ -301,6 +302,42 @@ def read_jsonl_incremental(
 read_highlights = read_jsonl_incremental
 
 
+_SCHEDULED_TASK_NAME = "CS2-OBS-AutoClip"
+
+
+def _wait_pid_exit(pid: int, timeout: float = 3.0) -> bool:
+    """Wait for a process ID to exit without polling TCP ports."""
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        synchronize = 0x00100000
+        wait_object_0 = 0x00000000
+        error_invalid_parameter = 87
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        kernel32.WaitForSingleObject.restype = ctypes.c_uint32
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
+        handle = kernel32.OpenProcess(synchronize, 0, int(pid))
+        if not handle:
+            return ctypes.get_last_error() == error_invalid_parameter
+        try:
+            wait_ms = max(1, int(timeout * 1000))
+            return kernel32.WaitForSingleObject(handle, wait_ms) == wait_object_0
+        finally:
+            kernel32.CloseHandle(handle)
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return True
+        time.sleep(0.03)
+    return False
+
+
 class _Worker(threading.Thread):
     """HTTP/filesystem/process worker; no Tk objects are touched here."""
 
@@ -315,9 +352,12 @@ class _Worker(threading.Thread):
         self.stop_event = threading.Event()
         self.paused = threading.Event()
         self._daemon: subprocess.Popen[Any] | None = None
+        self._last_pid: int | None = None
         self._json_state = (0, 0)
         self._records: list[dict[str, Any]] = []
         self._config_path = Path("config.toml")
+        # Bypass Windows system/environment proxies for loopback daemon requests.
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     def command(self, value: Any) -> None:
         if not self.stop_event.is_set():
@@ -340,12 +380,17 @@ class _Worker(threading.Thread):
     def _url(self, suffix: str) -> str:
         return f"http://{self.config.gsi.host}:{self.config.gsi.port}{suffix}"
 
-    def _request(self, suffix: str, method: str = "GET") -> tuple[int, dict[str, Any]]:
-        headers = {"Authorization": f"Bearer {self.config.gsi.auth_token}"}
+    def _request(self, suffix: str, method: str = "GET", *, timeout: float = 0.25) -> tuple[int, dict[str, Any]]:
+        headers = {
+            "Authorization": f"Bearer {self.config.gsi.auth_token}",
+            "Connection": "close",
+        }
         body = b"" if method == "GET" else json.dumps({"auth": {"token": self.config.gsi.auth_token}}).encode()
+        if method != "GET":
+            headers["Content-Type"] = "application/json"
         request = urllib.request.Request(self._url(suffix), data=body, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(request, timeout=0.8) as response:
+            with self._opener.open(request, timeout=timeout) as response:
                 raw = response.read(256 * 1024)
                 try:
                     value = json.loads(raw.decode("utf-8"))
@@ -357,6 +402,14 @@ class _Worker(threading.Thread):
         except (urllib.error.URLError, OSError, TimeoutError, ValueError):
             return 0, {}
 
+    def _emit_snapshot(self, online: bool, status: dict[str, Any]) -> None:
+        pid = _integer(status.get("pid")) if online else None
+        self._last_pid = pid if online else None
+        self._json_state, self._records = read_jsonl_incremental(
+            self.config.output.output_dir / "highlights.jsonl", self._json_state, self._records
+        )
+        self._emit("snapshot", {"online": online, "status": status, "json_state": self._json_state, "records": self._records})
+
     def _poll(self) -> None:
         status_code, status = self._request("/status")
         if status_code == 404:
@@ -364,65 +417,130 @@ class _Worker(threading.Thread):
             if health_code == 200:
                 status_code, status = health_code, {"legacy_healthz": True}
         online = status_code == 200 and bool(status.get("ok", True))
-        self._json_state, self._records = read_jsonl_incremental(
-            self.config.output.output_dir / "highlights.jsonl", self._json_state, self._records
-        )
-        self._emit("snapshot", {"online": online, "status": status, "json_state": self._json_state, "records": self._records})
+        self._emit_snapshot(online, status)
 
     @staticmethod
     def _creation_flags() -> int:
         return getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
+    @staticmethod
+    def _detached_flags() -> int:
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        flags |= getattr(subprocess, "DETACHED_PROCESS", 0)
+        flags |= getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        return flags
+
+    def _sync_scheduled_task(self, *, enabled: bool) -> subprocess.Popen[Any] | None:
+        """Toggle the Windows Scheduled Task asynchronously without spawning PowerShell."""
+        if sys.platform != "win32" or self.script is None or not self.script.is_file():
+            return None
+        flag = "/enable" if enabled else "/disable"
+        try:
+            return subprocess.Popen(
+                ["schtasks.exe", "/change", "/tn", _SCHEDULED_TASK_NAME, flag],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=self._creation_flags(),
+            )
+        except OSError:
+            return None
+
+    def _spawn_daemon(self) -> subprocess.Popen[Any]:
+        cwd = Path.cwd()
+        env: dict[str, str] | None = None
+        if getattr(sys, "frozen", False):
+            config_path = self.config_path.resolve()
+            cwd = config_path.parent
+            command = [sys.executable, "run", "--config", str(config_path),
+                       "--log-file", str(cwd / "logs" / "autoclip.log")]
+            env = {**os.environ, "PYINSTALLER_RESET_ENVIRONMENT": "1"}
+        else:
+            pythonw = Path(sys.executable).with_name("pythonw.exe")
+            executable = pythonw if pythonw.is_file() else Path(sys.executable)
+            command = [str(executable), "-m", "autoclip", "run", "--config", str(self.config_path)]
+        if self.script is not None and self.script.is_file():
+            project_root = self.script.parent
+            cwd = project_root
+            command.extend(["--log-file", str(project_root / "logs" / "autoclip.log")])
+            src_dir = project_root / "src"
+            if src_dir.is_dir():
+                env = os.environ.copy()
+                old_pythonpath = env.get("PYTHONPATH", "")
+                env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{old_pythonpath}" if old_pythonpath else str(src_dir)
+        return subprocess.Popen(
+            command,
+            cwd=str(cwd),
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            creationflags=self._detached_flags(),
+            close_fds=True,
+        )
+
     def _start(self) -> None:
         self._emit("message", ("switching", "正在启动服务…"))
-        if self.script is not None and self.script.is_file():
-            command = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(self.script), "start-bg"]
-            try:
-                subprocess.run(command, cwd=str(self.script.parent), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                               timeout=8, creationflags=self._creation_flags(), check=False)
-            except (OSError, subprocess.SubprocessError) as error:
-                self._emit("message", ("error", f"启动服务失败：{error}"))
-            self._poll()
+        status_code, status = self._request("/status", timeout=0.12)
+        if status_code == 200 and bool(status.get("ok", True)):
+            self._sync_scheduled_task(enabled=True)
+            self._emit_snapshot(True, status)
             return
-        pythonw = Path(sys.executable).with_name("pythonw.exe")
-        executable = pythonw if pythonw.is_file() else Path(sys.executable)
-        command = [str(executable), "-m", "autoclip", "run", "--config", str(self.config_path)]
         try:
-            self._daemon = subprocess.Popen(command, cwd=str(Path.cwd()), stdout=subprocess.DEVNULL,
-                                             stderr=subprocess.DEVNULL, creationflags=self._creation_flags())
+            self._daemon = self._spawn_daemon()
         except OSError as error:
             self._emit("message", ("error", f"启动服务失败：{error}"))
-            self._poll()
+            self._emit_snapshot(False, {})
             return
-        deadline = time.monotonic() + 3.0
+        self._sync_scheduled_task(enabled=True)
+        deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline and not self.stop_event.is_set():
-            self._poll()
-            status = self._request("/status")[0]
-            if status == 200:
+            status_code, status = self._request("/status", timeout=0.08)
+            if status_code == 200 and bool(status.get("ok", True)):
+                self._emit_snapshot(True, status)
+                return
+            if self._daemon is not None and self._daemon.poll() is not None:
                 break
-            time.sleep(0.2)
+            time.sleep(0.03)
         self._poll()
 
     def _stop(self) -> None:
         self._emit("message", ("switching", "正在停止服务…"))
-        if self.script is not None and self.script.is_file():
-            command = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(self.script), "stop-bg"]
-            try:
-                subprocess.run(command, cwd=str(self.script.parent), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                               timeout=8, creationflags=self._creation_flags(), check=False)
-            except (OSError, subprocess.SubprocessError) as error:
-                self._emit("message", ("error", f"停止服务失败：{error}"))
-            self._poll()
-            return
-        self._request("/control/shutdown", "POST")
-        deadline = time.monotonic() + 4.0
-        while time.monotonic() < deadline and not self.stop_event.is_set():
-            if self._request("/status")[0] != 200:
-                break
-            time.sleep(0.2)
-        if self._daemon is not None and self._daemon.poll() is None:
+        pid = self._last_pid
+        if pid is None and self._daemon is not None and self._daemon.poll() is None:
+            pid = self._daemon.pid
+        if pid is None:
+            code, status = self._request("/status", timeout=0.15)
+            if code == 200:
+                pid = _integer(status.get("pid"))
+        # Disable the scheduled task concurrently so the 5m watchdog cannot revive the daemon.
+        task_proc = self._sync_scheduled_task(enabled=False)
+        self._request("/control/shutdown", "POST", timeout=0.8)
+        exited = False
+        if pid is not None:
+            exited = _wait_pid_exit(pid, timeout=3.0)
+        if not exited:
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline and not self.stop_event.is_set():
+                if self._request("/healthz", timeout=0.1)[0] != 200:
+                    exited = True
+                    break
+                time.sleep(0.04)
+        if not exited and self._daemon is not None and self._daemon.poll() is None:
             self._daemon.terminate()
-        self._poll()
+            try:
+                self._daemon.wait(timeout=1.0)
+                exited = True
+            except subprocess.TimeoutExpired:
+                pass
+        if task_proc is not None:
+            try:
+                task_proc.wait(timeout=0.4)
+            except subprocess.TimeoutExpired:
+                pass
+        if exited:
+            self._emit_snapshot(False, {})
+        else:
+            self._poll()
 
     @property
     def config_path(self) -> Path:
@@ -436,17 +554,19 @@ class _Worker(threading.Thread):
         next_poll = 0.0
         while not self.stop_event.is_set():
             try:
-                command = self.commands.get(timeout=0.2)
+                command = self.commands.get(timeout=0.15)
             except queue.Empty:
                 command = ""
             immediate = False
             if command == "start":
                 self._start()
-                immediate = True
-            elif command == "stop":
+                next_poll = time.monotonic() + self.poll_interval
+                continue
+            if command == "stop":
                 self._stop()
-                immediate = True
-            elif command == "refresh":
+                next_poll = time.monotonic() + self.poll_interval
+                continue
+            if command == "refresh":
                 immediate = True
             elif command == "open-folder":
                 self._open_folder()
@@ -530,6 +650,18 @@ def _format_uptime_cn(value: object) -> str:
     return f"{minutes} 分钟"
 
 
+def _pending_clip_text(status: Mapping[str, Any]) -> str:
+    """Return the separate queue line shown only while work remains."""
+    pending = _integer(status.get("pending_clips")) or 0
+    if pending <= 0:
+        return ""
+    if bool(status.get("clip_processing")):
+        return f"正在无损剪辑 · 剩余 {pending} 段"
+    if bool(status.get("clip_deferred")):
+        return f"{pending} 段待剪辑 · 退出 CS2 后开始"
+    return f"准备无损剪辑 · 共 {pending} 段"
+
+
 _MODE_NAMES = {
     "competitive": "竞技模式",
     "premier": "优先模式",
@@ -564,7 +696,9 @@ class AutoClipWindow:
         self.root.geometry(f"{self.px(900)}x{self.px(560)}")
         self.root.minsize(self.px(780), self.px(470))
         self.root.configure(bg="#12151C")
-        icon_file = Path(__file__).resolve().parents[2] / "assets" / "autoclip.ico"
+        project_dir = Path(__file__).resolve().parents[2]
+        resource_dir = Path(getattr(sys, "_MEIPASS", project_dir))
+        icon_file = resource_dir / "assets" / "autoclip.ico"
         if icon_file.is_file():
             try:
                 self.root.iconbitmap(default=str(icon_file))
@@ -572,9 +706,10 @@ class AutoClipWindow:
                 pass
         _set_dark_titlebar(self.root)
         self.events: queue.Queue[tuple[str, Any]] = queue.Queue()
-        script = Path(__file__).resolve().parents[2] / "Run-AutoClip.ps1"
+        script = project_dir / "Run-AutoClip.ps1"
         try:
-            use_script = script.is_file() and self.config_path.resolve() == (script.parent / "config.toml").resolve()
+            use_script = (not getattr(sys, "frozen", False) and script.is_file()
+                          and self.config_path.resolve() == (script.parent / "config.toml").resolve())
         except OSError:
             use_script = False
         self.worker = _Worker(config, script if use_script else None, self.events)
@@ -595,12 +730,39 @@ class AutoClipWindow:
         self.cs2_value_var = tk.StringVar(value="暂无活跃对局")
         self.cs2_sub_var = tk.StringVar(value="进入 CS2 对局后自动显示地图与连杀")
         self.count_var = tk.StringVar(value="近期高光录像（共 0 段 · 双击直接播放）")
+        if getattr(sys, "frozen", False):
+            menu = tk.Menu(self.root)
+            settings = tk.Menu(menu, tearoff=False)
+            settings.add_command(label="安装 CS2 GSI", command=self._install_gsi)
+            settings.add_command(label="打开配置目录", command=lambda: _open_path(self.config_path.parent))
+            menu.add_cascade(label="设置", menu=settings)
+            self.root.configure(menu=menu)
         self._build()
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.root.bind("<Unmap>", self._on_unmap)
         self.root.bind("<Map>", self._on_map)
         self.worker.start()
         self._after = self.root.after(250, self._drain)
+
+    def _install_gsi(self) -> None:
+        from tkinter import filedialog, messagebox
+
+        title = "安装 CS2 GSI"
+        try:
+            directory = find_cs2_cfg_dir()
+            if directory is None:
+                selected = filedialog.askdirectory(parent=self.root, title="选择 CS2 的 game/csgo/cfg 目录", mustexist=True)
+                if not selected:
+                    return
+                directory = Path(selected)
+                if tuple(part.casefold() for part in directory.parts[-3:]) != ("game", "csgo", "cfg"):
+                    messagebox.showerror(title, "请选择 CS2 的 game/csgo/cfg 目录。", parent=self.root)
+                    return
+            install_gsi(directory, self.config.gsi)
+        except (OSError, ValueError) as error:
+            messagebox.showerror(title, str(error), parent=self.root)
+        else:
+            messagebox.showinfo(title, "GSI 已安装。请重启 CS2 以加载配置。", parent=self.root)
 
     def _build(self) -> None:
         tk, ttk, px = self.tk, self.ttk, self.px
@@ -621,6 +783,8 @@ class AutoClipWindow:
         style.configure("CardTitle.TLabel", background="#1A1F29", foreground="#94A3B8", font=("Microsoft YaHei UI", 9, "bold"))
         style.configure("CardValue.TLabel", background="#1A1F29", foreground="#F0F4F8", font=("Microsoft YaHei UI", 12, "bold"))
         style.configure("CardSub.TLabel", background="#1A1F29", foreground="#94A3B8", font=("Microsoft YaHei UI", 9))
+        style.configure("Queue.TLabel", background="#1A1F29", foreground="#60A5FA", font=("Microsoft YaHei UI", 9, "bold"))
+        style.configure("QueueDeferred.TLabel", background="#1A1F29", foreground="#F59E0B", font=("Microsoft YaHei UI", 9, "bold"))
         style.configure("Primary.TButton", background="#2563EB", foreground="#FFFFFF", padding=(px(11), px(6)), borderwidth=0)
         style.map("Primary.TButton", background=[("active", "#3B82F6"), ("disabled", "#1E293B")], foreground=[("disabled", "#64748B")])
         style.configure("TButton", background="#2B3548", foreground="#F0F4F8", padding=(px(10), px(6)), borderwidth=0)
@@ -659,9 +823,9 @@ class AutoClipWindow:
         ttk.Label(title_box, textvariable=self.detail_var, style="Muted.TLabel").grid(row=1, column=0, sticky="w", pady=(px(3), 0))
         controls = ttk.Frame(header, style="App.TFrame")
         controls.grid(row=0, column=1, sticky="e", padx=(px(12), 0))
-        self.start_button = ttk.Button(controls, text="启动服务", style="Primary.TButton", command=self.worker.start_daemon)
+        self.start_button = ttk.Button(controls, text="启动服务", style="Primary.TButton", command=self._on_start_clicked)
         self.start_button.grid(row=0, column=0, padx=(0, px(6)))
-        self.stop_button = ttk.Button(controls, text="停止服务", command=self.worker.stop_daemon)
+        self.stop_button = ttk.Button(controls, text="停止服务", command=self._on_stop_clicked)
         self.stop_button.grid(row=0, column=1, padx=(0, px(6)))
         ttk.Button(controls, text="打开录像目录", command=lambda: self.worker.command("open-folder")).grid(row=0, column=2, padx=(0, px(6)))
         ttk.Button(controls, text="刷新", command=lambda: self.worker.command("refresh")).grid(row=0, column=3)
@@ -670,6 +834,8 @@ class AutoClipWindow:
         cards.grid(row=1, column=0, sticky="ew", pady=(px(18), px(12)))
         for column in range(3):
             cards.grid_columnconfigure(column, weight=1, uniform="cards")
+        self.service_queue_var = tk.StringVar(value="")
+        self.service_queue_label = None
         card_data = (("后台服务", self.service_value_var, self.service_sub_var),
                      ("OBS 回放缓存", self.obs_value_var, self.obs_sub_var),
                      ("当前对局", self.cs2_value_var, self.cs2_sub_var))
@@ -677,8 +843,23 @@ class AutoClipWindow:
             card = ttk.Frame(cards, style="Card.TFrame", padding=px(12))
             card.grid(row=0, column=column, sticky="nsew", padx=(0 if column == 0 else px(5), px(5) if column < 2 else 0))
             ttk.Label(card, text=title, style="CardTitle.TLabel").grid(row=0, column=0, sticky="w")
-            ttk.Label(card, textvariable=value, style="CardValue.TLabel").grid(row=1, column=0, sticky="w", pady=(px(5), 0))
-            ttk.Label(card, textvariable=sub, style="CardSub.TLabel").grid(row=2, column=0, sticky="w", pady=(px(3), 0))
+            card.grid_columnconfigure(0, weight=1)
+            value_label = ttk.Label(card, textvariable=value, style="CardValue.TLabel", justify="left")
+            value_label.grid(row=1, column=0, sticky="w", pady=(px(5), 0))
+            sub_label = ttk.Label(card, textvariable=sub, style="CardSub.TLabel", justify="left")
+            sub_label.grid(row=2, column=0, sticky="w", pady=(px(3), 0))
+            card_labels = [value_label, sub_label]
+            if column == 0:
+                self.service_queue_label = ttk.Label(card, textvariable=self.service_queue_var,
+                                                      style="Queue.TLabel", justify="left")
+                self.service_queue_label.grid(row=3, column=0, sticky="w", pady=(px(3), 0))
+                self.service_queue_label.grid_remove()
+                card_labels.append(self.service_queue_label)
+            def resize_labels(_event, labels=tuple(card_labels), frame=card):
+                width = max(px(120), frame.winfo_width() - px(24))
+                for label in labels:
+                    label.configure(wraplength=width)
+            card.bind("<Configure>", resize_labels)
 
         ttk.Label(root_frame, text="高光录像", style="Section.TLabel").grid(row=2, column=0, sticky="w", pady=(px(4), px(7)))
         self.table_frame = ttk.Frame(root_frame, style="Card.TFrame")
@@ -688,14 +869,15 @@ class AutoClipWindow:
         columns = ("time", "map_round", "reason", "duration")
         self.table = ttk.Treeview(self.table_frame, columns=columns, show="headings", selectmode="browse")
         for column, heading, width, minimum, anchor, stretch in (
-            ("time", "保存时间", 175, 155, "w", False),
-            ("map_round", "地图 / 回合", 165, 135, "w", False),
-            ("reason", "保存原因", 340, 220, "w", True),
-            ("duration", "片段时长", 105, 85, "e", False),
+            ("time", "保存时间", 155, 145, "w", False),
+            ("map_round", "地图 / 回合", 155, 135, "w", False),
+            ("reason", "保存原因", 255, 180, "w", True),
+            ("duration", "片段时长", 90, 80, "e", False),
         ):
             self.table.heading(column, text=heading, anchor=anchor)
             self.table.column(column, width=px(width), minwidth=px(minimum), anchor=anchor, stretch=stretch)
         self.table.grid(row=0, column=0, sticky="nsew", padx=(px(8), 0), pady=px(8))
+        self.table.bind("<Configure>", self._fit_table_columns, add="+")
         scroll = ttk.Scrollbar(self.table_frame, orient="vertical", command=self.table.yview, style="Dark.Vertical.TScrollbar")
         scroll.grid(row=0, column=1, sticky="ns", padx=(0, px(8)), pady=px(8))
         self.table.configure(yscrollcommand=scroll.set)
@@ -714,6 +896,15 @@ class AutoClipWindow:
         self.play_button.grid(row=0, column=2, padx=(px(6), 0))
         self.locate_button = ttk.Button(footer, text="在文件夹中定位", command=self._locate_selected)
         self.locate_button.grid(row=0, column=3, padx=(px(6), 0))
+
+    def _fit_table_columns(self, _event: Any = None) -> None:
+        """Keep the fixed columns visible; only the reason column absorbs extra width."""
+        if not self.table.winfo_exists():
+            return
+        fixed = sum(self.table.column(name, "width") for name in ("time", "map_round", "duration"))
+        available = max(0, self.table.winfo_width() - 2)
+        reason = max(self.table.column("reason", "minwidth"), available - fixed)
+        self.table.column("reason", width=reason)
 
     def _open_selected(self) -> None:
         item = self.table.selection()
@@ -753,6 +944,32 @@ class AutoClipWindow:
             if self._after is None:
                 self._after = self.root.after(250, self._drain)
 
+    def _on_start_clicked(self) -> None:
+        if self._switching:
+            return
+        self._begin_switching("正在启动服务…")
+        self.worker.start_daemon()
+
+    def _on_stop_clicked(self) -> None:
+        if self._switching:
+            return
+        self._begin_switching("正在停止服务…")
+        self.worker.stop_daemon()
+
+    def _begin_switching(self, message: str) -> None:
+        self._switching = True
+        self.status_var.set(f"● {message}")
+        self.status_label.configure(style="Switching.TLabel")
+        self.start_button.state(["disabled"])
+        self.stop_button.state(["disabled"])
+        if not self._destroyed:
+            if self._after is not None:
+                try:
+                    self.root.after_cancel(self._after)
+                except self.tk.TclError:
+                    pass
+            self._after = self.root.after(40, self._drain)
+
     def _drain(self) -> None:
         if self._destroyed:
             return
@@ -767,6 +984,8 @@ class AutoClipWindow:
                         self._switching = True
                         self.status_var.set(f"● {message}")
                         self.status_label.configure(style="Switching.TLabel")
+                        self.start_button.state(["disabled"])
+                        self.stop_button.state(["disabled"])
                     elif level == "error":
                         self._switching = False
                         self.status_var.set("● 服务异常")
@@ -775,7 +994,8 @@ class AutoClipWindow:
         except queue.Empty:
             pass
         if not self._destroyed and self.root.state() != "iconic":
-            self._after = self.root.after(250, self._drain)
+            delay = 40 if self._switching else 250
+            self._after = self.root.after(delay, self._drain)
 
     def _snapshot(self, snapshot: Mapping[str, Any]) -> None:
         status = snapshot.get("status")
@@ -803,15 +1023,26 @@ class AutoClipWindow:
         if online:
             uptime = _format_uptime_cn(status.get("uptime_sec"))
             self.service_value_var.set(f"常驻监听 · 已运行 {uptime}" if uptime else "常驻监听中")
-            saved = status.get("saved_clips", status.get("saved_clips_session"))
-            packets = status.get("gsi_packets")
-            if _integer(saved) is not None and _integer(packets) is not None:
-                self.service_sub_var.set(f"本次已归档 {_integer(saved)} 段 · 累计同步 {_integer(packets)} 次")
+            saved = _integer(status.get("saved_clips", status.get("saved_clips_session")))
+            packets = _integer(status.get("gsi_packets"))
+            self.service_sub_var.set(
+                f"已归档 {saved} 段 · 同步 {packets} 次" if saved is not None and packets is not None
+                else "正在同步服务状态"
+            )
+            pending_text = _pending_clip_text(status)
+            self.service_queue_var.set(pending_text)
+            if pending_text:
+                self.service_queue_label.grid()
+                self.service_queue_label.configure(
+                    style="QueueDeferred.TLabel" if bool(status.get("clip_deferred")) and not bool(status.get("clip_processing")) else "Queue.TLabel"
+                )
             else:
-                self.service_sub_var.set("后台进程在线")
+                self.service_queue_label.grid_remove()
         else:
             self.service_value_var.set("未运行")
             self.service_sub_var.set("服务已停止，对局高光暂不会自动保存")
+            self.service_queue_var.set("")
+            self.service_queue_label.grid_remove()
 
         if not online:
             self.obs_value_var.set("未检测")
@@ -941,6 +1172,8 @@ def run_gui(config_path: Path = Path("config.toml")) -> int:
     """Load settings, tune this process, and run the dashboard."""
     config_path = Path(config_path)
     config = load_config(config_path)
+    if getattr(sys, "frozen", False):
+        config = ensure_auth_token(config_path, config)
     from .win32_tuning import tune_process
     tune_process(config.system, apply=True)
     return AutoClipWindow(config, config_path).run()

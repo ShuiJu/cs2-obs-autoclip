@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ntpath
+import sys
 from importlib import resources
 from pathlib import Path, PureWindowsPath
 from string import Template
@@ -168,7 +169,8 @@ def _read_template() -> str:
     try:
         return resources.files("autoclip._templates").joinpath(_TEMPLATE_NAME).read_text(encoding="utf-8")
     except (ModuleNotFoundError, FileNotFoundError):
-        return (Path(__file__).resolve().parents[2] / "cfg" / _TEMPLATE_NAME).read_text(encoding="utf-8")
+        root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[2]))
+        return (root / "cfg" / _TEMPLATE_NAME).read_text(encoding="utf-8")
 
 
 def _quote_value(value: str) -> str:

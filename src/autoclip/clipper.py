@@ -226,11 +226,14 @@ def _unlink(path: Path) -> None:
         log.warning("Could not remove %s: %s", path, exc)
 
 
-def _append_metadata(target: Path, ctx: RoundContext, saved_at: float, window: TrimWindow | None, rules) -> None:
+def _append_metadata(
+    target: Path, ctx: RoundContext, saved_at: float, saved_at_wall: datetime,
+    window: TrimWindow | None, rules,
+) -> None:
     record = {
         "filename": target.name,
         "saved_at": saved_at,
-        "saved_at_iso": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "saved_at_iso": saved_at_wall.strftime("%Y-%m-%d %H:%M:%S"),
         "trigger_reason": ctx.trigger_reason,
         "rule_reasons": matching_reasons(ctx, rules),
         "map_name": ctx.map_name,
@@ -263,8 +266,11 @@ class Clipper:
         self.config = config
         self._lock = asyncio.Lock()
 
-    async def process(self, replay: Path, ctx: RoundContext, saved_at: float) -> Path:
-        now = datetime.now()
+    async def process(
+        self, replay: Path, ctx: RoundContext, saved_at: float, *,
+        saved_at_wall: datetime | None = None,
+    ) -> Path:
+        now = saved_at_wall if saved_at_wall is not None else datetime.now()
         output = self.config.output
         async with self._lock:
             await _wait_ready(replay)
@@ -276,7 +282,7 @@ class Clipper:
                 if remove_replay:
                     _unlink(replay)
                 if output.write_metadata_jsonl:
-                    _append_metadata(target, ctx, saved_at, window, self.config.rules)
+                    _append_metadata(target, ctx, saved_at, now, window, self.config.rules)
 
             def move_replay() -> bool:
                 try:

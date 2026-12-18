@@ -37,3 +37,5 @@ ffprobe_path = ""
 below_normal_priority = true
 bind_to_ecores = true
 eco_qos = false
+cs2_process_name = "cs2.exe"             # Windows process name to watch
+cs2_poll_interval_sec = 2.0                # Check interval; no tasklist process is spawned
