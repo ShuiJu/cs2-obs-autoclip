@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ntpath
+import os
 import sys
 from importlib import resources
 from pathlib import Path, PureWindowsPath
@@ -99,12 +100,22 @@ def _registry_steam_path() -> Path | None:
         import winreg
     except ImportError:
         return None
-    try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam") as key:
-            path, _ = winreg.QueryValueEx(key, "SteamPath")
-    except OSError:
-        return None
-    return Path(path) if isinstance(path, str) and path and "\0" not in path else None
+    for hive, subkey, value in (
+        ("HKEY_CURRENT_USER", r"Software\Valve\Steam", "SteamPath"),
+        ("HKEY_LOCAL_MACHINE", r"Software\WOW6432Node\Valve\Steam", "InstallPath"),
+        ("HKEY_LOCAL_MACHINE", r"Software\Valve\Steam", "InstallPath"),
+    ):
+        try:
+            with winreg.OpenKey(getattr(winreg, hive), subkey) as key:
+                path, _ = winreg.QueryValueEx(key, value)
+        except OSError:
+            continue
+        if isinstance(path, str) and path and "\0" not in path:
+            root = Path(path)
+            if root.is_absolute() and (root / "steamapps").is_dir():
+                return root
+    programs = os.environ.get("ProgramFiles(x86)")
+    return Path(programs) / "Steam" if programs else None
 
 
 def _steam_libraries(root: Path) -> Iterator[Path]:
@@ -179,15 +190,28 @@ def _quote_value(value: str) -> str:
     return value.replace("\\", "\\\\").replace('"', '\\"')
 
 
-def install_gsi(cfg_dir: Path, config: GsiConfig) -> Path:
-    """Render and atomically replace only AutoClip's GSI file if contents changed."""
+def _gsi_payload(config: GsiConfig) -> bytes:
     if not config.auth_token.strip() or config.auth_token == "auto":
         raise ValueError("Generate a GSI auth token before installing the GSI config")
     if config.host != "127.0.0.1" or not 1 <= config.port <= 65535:
         raise ValueError("The GSI endpoint must use 127.0.0.1 and a valid port")
     uri = f"http://{config.host}:{config.port}/gsi"
     text = Template(_read_template()).substitute(uri=uri, token=_quote_value(config.auth_token))
-    payload = text.encode("utf-8")
+    return text.encode("utf-8")
+
+
+def uninstall_gsi(cfg_dir: Path, config: GsiConfig) -> bool:
+    """Leave modified files and files belonging to other installations alone."""
+    target = cfg_dir / GSI_FILENAME
+    if target.is_symlink() or not target.is_file() or target.read_bytes() != _gsi_payload(config):
+        return False
+    target.unlink()
+    return True
+
+
+def install_gsi(cfg_dir: Path, config: GsiConfig) -> Path:
+    """Render and atomically replace only AutoClip's GSI file if contents changed."""
+    payload = _gsi_payload(config)
     cfg_dir.mkdir(parents=True, exist_ok=True)
     target = cfg_dir / GSI_FILENAME
     if not target.is_symlink() and target.is_file():

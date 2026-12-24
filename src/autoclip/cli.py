@@ -6,7 +6,6 @@ import hmac
 import logging
 from logging.handlers import RotatingFileHandler
 import os
-import shutil
 import signal
 import sys
 from dataclasses import replace
@@ -15,17 +14,12 @@ from pathlib import Path
 from aiohttp import ClientError, ClientSession, ClientTimeout
 
 from .clipper import resolve_media_tools
-from .config import AppConfig, ConfigError, ensure_auth_token, generate_auth_token, load_config, write_config
+from .config import AppConfig, ConfigError, ensure_auth_token, generate_auth_token, load_config, local_settings, write_config
 from .obs_config_reader import read_obs_config
 from .obs_ws import ObsClient, ObsError
 from .service import AutoClipService
-from .steam_locator import find_cs2_cfg_dir, install_gsi, read_installed_token
+from .steam_locator import find_cs2_cfg_dir, install_gsi, read_installed_token, uninstall_gsi
 from .win32_tuning import tune_process
-
-_DEFAULT_FFMPEG_SEARCH_DIRS: tuple[Path, ...] = (
-    Path("C:/ffmpeg/bin"),
-    Path(os.environ.get("ProgramFiles", "C:/Program Files")) / "ffmpeg" / "bin",
-) if sys.platform == "win32" else ()
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -35,7 +29,9 @@ def _parser() -> argparse.ArgumentParser:
     init.add_argument("--force", action="store_true", help="replace an existing config")
     init.add_argument("--ffmpeg-dir", type=Path, help="directory containing ffmpeg and ffprobe")
     install = commands.add_parser("install-gsi", help="install the AutoClip GSI config into CS2")
-    install.add_argument("--cs2-cfg-dir", type=Path, help="override Steam discovery")
+    uninstall = commands.add_parser("uninstall-gsi", help="remove only the unchanged matching AutoClip GSI file")
+    for subparser in (install, uninstall):
+        subparser.add_argument("--cs2-cfg-dir", type=Path, help="override Steam discovery")
     status = commands.add_parser("status", help="check local setup and OBS availability")
     probe = commands.add_parser("probe-obs", help="verify the OBS WebSocket protocol and replay buffer")
     probe.add_argument("--trigger-save", action="store_true", help="save one real replay in OBS")
@@ -44,26 +40,21 @@ def _parser() -> argparse.ArgumentParser:
     run = commands.add_parser("run", help="start AutoClip daemon")
     run.add_argument("--log-file", type=Path, help="write rotating daemon logs to file")
     gui = commands.add_parser("gui", help="open the Windows dashboard")
+    gui.add_argument("--setup", action="store_true", help="show local setup even with an existing config")
     default_config = Path("config.toml")
     if getattr(sys, "frozen", False):
         app_data = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
         default_config = app_data / "CS2-OBS-AutoClip" / "config.toml"
-    for subparser in (init, install, status, probe, sim, run, gui):
+    for subparser in (init, install, uninstall, status, probe, sim, run, gui):
         subparser.add_argument("--config", type=Path, default=default_config)
     return parser
 
 
-def _find_media(name: str, directory: Path | None) -> str:
-    if directory is None and (exe := shutil.which(name)):
-        return exe
-    roots = _DEFAULT_FFMPEG_SEARCH_DIRS if directory is None else (directory,)
-    for root in roots:
-        for basename in (f"{name}.exe", name):
-            if (path := root / basename).is_file():
-                return str(path.resolve())
-    if directory is not None:
-        raise ConfigError(f"{name} was not found in {directory}")
-    return ""
+def _find_media(name: str, directory: Path) -> str:
+    for basename in (f"{name}.exe", name):
+        if (path := directory / basename).is_file():
+            return str(path.resolve())
+    raise ConfigError(f"{name} was not found in {directory}")
 
 
 def _init_config(args: argparse.Namespace) -> None:
@@ -78,22 +69,19 @@ def _init_config(args: argparse.Namespace) -> None:
         except (ValueError, OSError):
             pass
     settings = read_obs_config()
-    defaults = AppConfig()
-    obs = replace(defaults.obs, port=settings.server_port or defaults.obs.port,
-                  password=settings.server_password or "",
-                  replay_buffer_seconds=settings.replay_buffer_seconds or defaults.obs.replay_buffer_seconds)
-    output = replace(defaults.output,
-                     output_dir=settings.recording_path / "CS2_Highlights" if settings.recording_path else defaults.output.output_dir,
-                     ffmpeg_path=_find_media("ffmpeg", args.ffmpeg_dir),
-                     ffprobe_path=_find_media("ffprobe", args.ffmpeg_dir))
+    defaults = local_settings(AppConfig(), settings)
+    output = defaults.output
+    if args.ffmpeg_dir is not None:
+        output = replace(output, ffmpeg_path=_find_media("ffmpeg", args.ffmpeg_dir),
+                         ffprobe_path=_find_media("ffprobe", args.ffmpeg_dir))
     config = replace(defaults, gsi=replace(defaults.gsi, auth_token=generate_auth_token() if token == "auto" else token),
-                     obs=obs, output=output)
+                     output=output)
     write_config(path, config)
     print(f"Created {path}. Next: install-gsi, then status.")
     if settings.server_enabled is False:
         print("OBS WebSocket is disabled. Enable it in OBS → Tools → WebSocket Server Settings.")
     if settings.replay_buffer_seconds is not None and settings.replay_buffer_seconds != 180:
-        print(f"OBS replay buffer is {settings.replay_buffer_seconds:g}s. Set it to 180s in OBS and update config.toml.")
+        print(f"Using OBS replay buffer length: {settings.replay_buffer_seconds:g}s (180s recommended).")
 
 
 def _report_tuning(config: AppConfig, *, apply: bool) -> None:
@@ -262,9 +250,10 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "gui":
             from .gui import run_gui
-            if frozen and not args.config.exists():
+            first_run = not args.config.exists()
+            if first_run:
                 _init_config(argparse.Namespace(config=args.config, force=False, ffmpeg_dir=None))
-            return run_gui(args.config)
+            return run_gui(args.config, show_setup=first_run or args.setup)
         config = load_config(args.config)
         if args.command == "install-gsi":
             directory = args.cs2_cfg_dir or find_cs2_cfg_dir()
@@ -274,6 +263,12 @@ def main(argv: list[str] | None = None) -> int:
                 raise ConfigError(f"CS2 cfg directory does not exist: {directory}")
             config = ensure_auth_token(args.config, config)
             print(f"Installed {install_gsi(directory, config.gsi)}. Restart CS2 to load it.")
+        elif args.command == "uninstall-gsi":
+            directory = args.cs2_cfg_dir or find_cs2_cfg_dir()
+            if directory is not None and uninstall_gsi(directory, config.gsi):
+                print(f"Removed AutoClip GSI from {directory}.")
+            else:
+                print("No unchanged matching AutoClip GSI file found; nothing removed.")
         elif args.command == "status":
             return asyncio.run(_status(config))
         elif args.command == "probe-obs":

@@ -23,8 +23,10 @@ from typing import Any
 import urllib.error
 import urllib.request
 
-from .config import AppConfig, RulesConfig, ensure_auth_token, load_config
-from .steam_locator import find_cs2_cfg_dir, install_gsi
+from .clipper import resolve_media_tools
+from .config import AppConfig, RulesConfig, ensure_auth_token, load_config, local_settings, refresh_local_settings
+from .obs_config_reader import read_obs_config
+from .steam_locator import GSI_FILENAME, find_cs2_cfg_dir, install_gsi
 
 
 _MAP_NAMES = {
@@ -503,7 +505,7 @@ class _Worker(threading.Thread):
             time.sleep(0.03)
         self._poll()
 
-    def _stop(self) -> None:
+    def _stop_daemon(self) -> None:
         self._emit("message", ("switching", "正在停止服务…"))
         pid = self._last_pid
         if pid is None and self._daemon is not None and self._daemon.poll() is None:
@@ -563,10 +565,14 @@ class _Worker(threading.Thread):
                 next_poll = time.monotonic() + self.poll_interval
                 continue
             if command == "stop":
-                self._stop()
+                self._stop_daemon()
                 next_poll = time.monotonic() + self.poll_interval
                 continue
-            if command == "refresh":
+            if isinstance(command, AppConfig):
+                self.config = command
+                self._json_state, self._records = (0, 0), []
+                immediate = True
+            elif command == "refresh":
                 immediate = True
             elif command == "open-folder":
                 self._open_folder()
@@ -730,13 +736,13 @@ class AutoClipWindow:
         self.cs2_value_var = tk.StringVar(value="暂无活跃对局")
         self.cs2_sub_var = tk.StringVar(value="进入 CS2 对局后自动显示地图与连杀")
         self.count_var = tk.StringVar(value="近期高光录像（共 0 段 · 双击直接播放）")
-        if getattr(sys, "frozen", False):
-            menu = tk.Menu(self.root)
-            settings = tk.Menu(menu, tearoff=False)
-            settings.add_command(label="安装 CS2 GSI", command=self._install_gsi)
-            settings.add_command(label="打开配置目录", command=lambda: _open_path(self.config_path.parent))
-            menu.add_cascade(label="设置", menu=settings)
-            self.root.configure(menu=menu)
+        menu = tk.Menu(self.root)
+        settings = tk.Menu(menu, tearoff=False)
+        settings.add_command(label="检测并配置本机…", command=self._setup_machine)
+        settings.add_command(label="安装 CS2 GSI", command=self._install_gsi)
+        settings.add_command(label="打开配置目录", command=lambda: _open_path(self.config_path.resolve().parent))
+        menu.add_cascade(label="设置", menu=settings)
+        self.root.configure(menu=menu)
         self._build()
         self.root.protocol("WM_DELETE_WINDOW", self.close)
         self.root.bind("<Unmap>", self._on_unmap)
@@ -744,12 +750,73 @@ class AutoClipWindow:
         self.worker.start()
         self._after = self.root.after(250, self._drain)
 
-    def _install_gsi(self) -> None:
+    def _setup_machine(self) -> None:
+        from tkinter import messagebox
+
+        title = "检测并配置本机"
+        settings = read_obs_config()
+        proposed = local_settings(self.config, settings)
+        directory = find_cs2_cfg_dir()
+        lines = []
+        if proposed.obs.follow_local_settings and proposed.obs.host == "127.0.0.1":
+            if settings.server_enabled is not True:
+                lines.append("请在 OBS → 工具 → WebSocket 服务器设置中启用服务。")
+            else:
+                lines.append(f"OBS WebSocket：已启用，端口 {proposed.obs.port}")
+            if settings.replay_enabled is not True:
+                lines.append("请在 OBS → 设置 → 输出中启用回放缓存。")
+            else:
+                lines.append(f"回放缓存：{proposed.obs.replay_buffer_seconds:g} 秒（建议 180 秒）")
+            lines.append("启动时跟随本机 OBS 的端口、密码和缓存时长。")
+        else:
+            lines.append("保留自定义 OBS 服务器设置。")
+        missing_tools = proposed.output.trim_mode != "none" and not all(resolve_media_tools(proposed.output))
+        if proposed.output.trim_mode != "none":
+            lines.append("未找到完整的 FFmpeg 工具，将保留整段回放。" if missing_tools else "FFmpeg 和 FFprobe 已就绪。")
+        lines.append(f"高光目录：{proposed.output.output_dir.absolute()}")
+        if directory is None:
+            lines.append("未找到 CS2，可在「设置 → 安装 CS2 GSI」手动选择目录。")
+        else:
+            action = "更新" if (directory / GSI_FILENAME).exists() else "安装"
+            lines.append(f"将{action} AutoClip 的 GSI 配置：\n{directory}")
+        lines.append("\n应用以上配置？不会修改 OBS 设置或其他 GSI 文件。")
+        if not messagebox.askyesno(title, "\n".join(lines), parent=self.root):
+            return
+        try:
+            self.config = refresh_local_settings(self.config_path, settings)
+            self._last_json_state = (-1, -1)
+            self.worker.command(self.config)
+        except (OSError, ValueError) as error:
+            messagebox.showerror(title, str(error), parent=self.root)
+            return
+        if directory is not None:
+            self._install_gsi(directory)
+        else:
+            messagebox.showinfo(title, "本机配置已保存。请安装 CS2 GSI 后启动服务。", parent=self.root)
+        if missing_tools and sys.platform == "win32":
+            self._offer_ffmpeg()
+
+    def _offer_ffmpeg(self) -> None:
+        from tkinter import messagebox
+
+        title = "安装 FFmpeg"
+        winget = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData/Local") / "Microsoft/WindowsApps/winget.exe"
+        if not winget.is_file():
+            messagebox.showinfo(title, "请安装 FFmpeg 和 FFprobe 并加入 PATH，或在 config.toml 中指定路径。", parent=self.root)
+            return
+        if messagebox.askyesno(title, "是否打开 WinGet 联网安装 Gyan.FFmpeg.Essentials？\n安装完成后可重新检测本机。", parent=self.root):
+            try:
+                subprocess.Popen([str(winget), "install", "--id", "Gyan.FFmpeg.Essentials", "--exact",
+                                  "--source", "winget", "--scope", "user"], creationflags=subprocess.CREATE_NEW_CONSOLE)
+            except OSError as error:
+                messagebox.showerror(title, str(error), parent=self.root)
+
+    def _install_gsi(self, directory: Path | None = None) -> None:
         from tkinter import filedialog, messagebox
 
         title = "安装 CS2 GSI"
         try:
-            directory = find_cs2_cfg_dir()
+            directory = directory or find_cs2_cfg_dir()
             if directory is None:
                 selected = filedialog.askdirectory(parent=self.root, title="选择 CS2 的 game/csgo/cfg 目录", mustexist=True)
                 if not selected:
@@ -762,7 +829,7 @@ class AutoClipWindow:
         except (OSError, ValueError) as error:
             messagebox.showerror(title, str(error), parent=self.root)
         else:
-            messagebox.showinfo(title, "GSI 已安装。请重启 CS2 以加载配置。", parent=self.root)
+            messagebox.showinfo(title, "GSI 已安装。请重启 CS2，开启 OBS 并点击「启动服务」。\n如果服务已在运行，请停止后重新启动。", parent=self.root)
 
     def _build(self) -> None:
         tk, ttk, px = self.tk, self.ttk, self.px
@@ -1168,12 +1235,13 @@ class AutoClipWindow:
         return 0
 
 
-def run_gui(config_path: Path = Path("config.toml")) -> int:
+def run_gui(config_path: Path = Path("config.toml"), *, show_setup: bool = False) -> int:
     """Load settings, tune this process, and run the dashboard."""
     config_path = Path(config_path)
-    config = load_config(config_path)
-    if getattr(sys, "frozen", False):
-        config = ensure_auth_token(config_path, config)
+    config = ensure_auth_token(config_path, load_config(config_path))
     from .win32_tuning import tune_process
     tune_process(config.system, apply=True)
-    return AutoClipWindow(config, config_path).run()
+    window = AutoClipWindow(config, config_path)
+    if show_setup:
+        window.root.after_idle(window._setup_machine)
+    return window.run()

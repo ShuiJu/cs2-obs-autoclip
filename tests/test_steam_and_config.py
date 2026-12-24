@@ -12,9 +12,9 @@ from types import SimpleNamespace
 import pytest
 
 from autoclip import win32_tuning as tuning
-from autoclip.config import AppConfig, GsiConfig, SystemConfig, ensure_auth_token, load_config, write_config
+from autoclip.config import AppConfig, GsiConfig, SystemConfig, ensure_auth_token, load_config, refresh_local_settings, write_config
 from autoclip.obs_config_reader import ObsSettings, read_obs_config
-from autoclip.steam_locator import GSI_FILENAME, _parse_keyvalues, find_cs2_cfg_dir, install_gsi, read_installed_token
+from autoclip.steam_locator import GSI_FILENAME, _parse_keyvalues, find_cs2_cfg_dir, install_gsi, read_installed_token, uninstall_gsi
 
 
 def _put(path: Path, text: str) -> Path:
@@ -175,6 +175,19 @@ def test_install_gsi_does_not_follow_managed_file_symlink(tmp_path):
     assert "unrelated" in other.read_text(encoding="utf-8")
 
 
+def test_uninstall_preserves_other_or_customized_gsi(tmp_path):
+    owner = GsiConfig(auth_token="mine")
+    target = install_gsi(tmp_path, owner)
+    assert not uninstall_gsi(tmp_path, GsiConfig(auth_token="other"))
+    assert read_installed_token(tmp_path) == "mine"
+    target.write_bytes(target.read_bytes() + b"// custom\n")
+    assert not uninstall_gsi(tmp_path, owner)
+    assert target.read_bytes().endswith(b"// custom\n")
+    install_gsi(tmp_path, owner)
+    assert uninstall_gsi(tmp_path, owner)
+    assert not target.exists()
+
+
 def test_read_installed_token_ignores_malformed_managed_cfg(tmp_path):
     _put(tmp_path / GSI_FILENAME, '"Title" { "auth" { "token" "test" }')
     assert read_installed_token(tmp_path) is None
@@ -229,6 +242,38 @@ def test_read_obs_config_falls_back_deterministically_and_ignores_bad_data(tmp_p
     _put(tmp_path / "plugin_config/obs-websocket/config.json", "not JSON")
     _put(tmp_path / "basic/profiles/alpha/basic.ini", "not INI")
     assert read_obs_config(tmp_path) == ObsSettings(replay_buffer_seconds=90.0, profile="Beta")
+
+
+def test_moving_to_new_pc_follows_obs_without_copying_secrets_or_resetting_rules(tmp_path, monkeypatch):
+    monkeypatch.setenv("APPDATA", str(tmp_path))
+    monkeypatch.setenv("OBS_WEBSOCKET_PASSWORD", "env-only")
+    recording = tmp_path / "录像 Files"
+    recording.mkdir()
+    root = tmp_path / "obs-studio"
+    ws = _put(root / "plugin_config/obs-websocket/config.json", '{"server_port": 4567, "server_password": "ws-only"}')
+    _put(root / "basic/profiles/Game/basic.ini", "[Output]\nMode=Advanced\n[AdvOut]\nRecRB=true\n"
+         f"RecRBTime=150\nRecFilePath={recording}\n")
+    old = tmp_path / "missing-drive" / "clips"
+    path = _put(tmp_path / "config.toml", '[gsi]\nauth_token="keep"\n[rules]\nmin_round_kills=4\n'
+                f'[output]\noutput_dir="{old.as_posix()}"\n[obs]\nport=4444\npassword="previous"\n')
+    assert load_config(path).obs.port == 4444
+    settings = read_obs_config()
+    assert settings.replay_enabled is True
+    updated = refresh_local_settings(path, settings)
+    assert updated.gsi.auth_token == "keep" and updated.rules.min_round_kills == 4
+    assert updated.output.output_dir == recording / "CS2_Highlights"
+    assert updated.obs.password == "env-only" and updated.obs.replay_buffer_seconds == 150
+    assert tomllib.loads(path.read_text(encoding="utf-8"))["obs"]["password"] == ""
+    monkeypatch.delenv("OBS_WEBSOCKET_PASSWORD")
+    ws.write_text('{"server_port": 4568, "server_password": "changed"}', encoding="utf-8")
+    current = load_config(path)
+    assert (current.obs.password, current.obs.port) == ("changed", 4568)
+    custom = tmp_path / "custom"
+    custom.mkdir()
+    write_config(path, replace(updated, obs=replace(updated.obs, host="other-pc", password="remote"),
+                               output=replace(updated.output, output_dir=custom)))
+    remote = refresh_local_settings(path, settings)
+    assert remote.obs.password == "remote" and remote.output.output_dir == custom
 
 
 def test_config_partial_defaults_and_password_override(tmp_path, monkeypatch):

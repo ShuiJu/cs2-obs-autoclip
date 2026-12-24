@@ -8,7 +8,7 @@
 #   <other cli args>    : forwarded directly to `python -m autoclip`
 $ErrorActionPreference = 'Stop'
 $TaskName = 'CS2-OBS-AutoClip'
-$pythonDir = Join-Path $env:LOCALAPPDATA 'Python\pythoncore-3.13-64'
+$pythonDir = Join-Path $PSScriptRoot '.venv\Scripts'
 $python = Join-Path $pythonDir 'python.exe'
 if (-not (Test-Path -LiteralPath $python -PathType Leaf)) {
     $python = (Get-Command python -CommandType Application).Source
@@ -133,7 +133,7 @@ function Start-AutoClipBackground {
         Write-Host "AutoClip daemon is already running on http://127.0.0.1:43120/healthz"
         return
     }
-    $argList = @('-m', 'autoclip', 'run', '--config', $configPath, '--log-file', $logPath)
+    $argList = "-m autoclip run --config `"$configPath`" --log-file `"$logPath`""
     Start-Process -FilePath $pythonw -ArgumentList $argList -WorkingDirectory $PSScriptRoot -WindowStyle Hidden | Out-Null
     for ($i = 0; $i -lt 60; $i++) {
         Start-Sleep -Milliseconds 40

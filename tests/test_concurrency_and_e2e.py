@@ -359,18 +359,21 @@ def test_simulate_only_archives_live_4k(tmp_path, capsys):
 
 
 def test_media_discovery_prefers_explicit_dir_then_path_then_defaults(tmp_path, monkeypatch):
+    from autoclip import clipper
+
     fallback = tmp_path / "fallback"
     explicit = tmp_path / "explicit"
     for directory in (fallback, explicit):
         directory.mkdir()
         (directory / "ffmpeg.exe").touch()
-    monkeypatch.setattr(cli, "_DEFAULT_FFMPEG_SEARCH_DIRS", (tmp_path / "missing", fallback))
-    monkeypatch.setattr(cli.shutil, "which", lambda _: "path-ffmpeg")
+    monkeypatch.setattr(clipper, "_DEFAULT_FFMPEG_SEARCH_DIRS", (tmp_path / "missing", fallback))
+    on_path = str(tmp_path / "path-ffmpeg")
+    monkeypatch.setattr(clipper.shutil, "which", lambda name: on_path if name == "ffmpeg" else None)
     assert cli._find_media("ffmpeg", explicit) == str((explicit / "ffmpeg.exe").resolve())
-    assert cli._find_media("ffmpeg", None) == "path-ffmpeg"
-    monkeypatch.setattr(cli.shutil, "which", lambda _: None)
-    assert cli._find_media("ffmpeg", None) == str((fallback / "ffmpeg.exe").resolve())
-    assert cli._find_media("ffprobe", None) == ""
+    moved = OutputConfig(ffmpeg_path=str(tmp_path / "old-pc" / "ffmpeg.exe"))
+    assert clipper.resolve_media_tools(moved) == (on_path, None)
+    monkeypatch.setattr(clipper.shutil, "which", lambda _: None)
+    assert clipper.resolve_media_tools(moved) == (str(fallback / "ffmpeg.exe"), None)
     with pytest.raises(ConfigError, match="ffprobe was not found"):
         cli._find_media("ffprobe", explicit)
 

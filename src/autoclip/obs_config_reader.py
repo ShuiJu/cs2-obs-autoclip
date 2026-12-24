@@ -19,6 +19,7 @@ class ObsSettings:
     replay_buffer_seconds: float | None = None
     recording_path: Path | None = None
     profile: str | None = None
+    replay_enabled: bool | None = None
 
 
 def _read_ini(path: Path) -> configparser.ConfigParser | None:
@@ -100,9 +101,9 @@ def _find_profile(root: Path) -> tuple[str | None, configparser.ConfigParser | N
     return None, None
 
 
-def _read_output(ini: configparser.ConfigParser | None) -> tuple[float | None, Path | None]:
+def _read_output(ini: configparser.ConfigParser | None) -> tuple[float | None, Path | None, bool | None]:
     if ini is None:
-        return None, None
+        return None, None, None
     mode = ini.get("Output", "Mode", fallback="").casefold()
     if mode == "advanced":
         section = "AdvOut"
@@ -115,7 +116,7 @@ def _read_output(ini: configparser.ConfigParser | None) -> tuple[float | None, P
         path_key = "FilePath"
     elif ini.get("AdvOut", "RecType", fallback="").casefold() == "ffmpeg":
         if ini.get("AdvOut", "FFOutputToFile", fallback="").casefold() not in {"true", "1"}:
-            return None, None  # FFmpeg URL output has no local recording or replay path.
+            return None, None, False  # FFmpeg URL output has no local recording or replay path.
         path_key = "FFFilePath"
     else:
         path_key = "RecFilePath"
@@ -127,7 +128,11 @@ def _read_output(ini: configparser.ConfigParser | None) -> tuple[float | None, P
         seconds = None
     if seconds is not None and (not math.isfinite(seconds) or seconds <= 0):
         seconds = None
-    return seconds, path
+    try:
+        enabled = ini.getboolean(section, "RecRB", fallback=None)
+    except ValueError:
+        enabled = None
+    return seconds, path, enabled
 
 
 def read_obs_config(root: Path | None = None) -> ObsSettings:
@@ -139,5 +144,5 @@ def read_obs_config(root: Path | None = None) -> ObsSettings:
         root = Path(appdata) / "obs-studio"
     enabled, port, password = _read_websocket(root)
     profile, ini = _find_profile(root)
-    seconds, path = _read_output(ini)
-    return ObsSettings(enabled, port, password, seconds, path, profile)
+    seconds, path, replay_enabled = _read_output(ini)
+    return ObsSettings(enabled, port, password, seconds, path, profile, replay_enabled)

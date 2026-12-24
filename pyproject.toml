@@ -4,11 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cs2-obs-autoclip"
-version = "0.1.0"
+version = "0.2.0"
 description = "Event-driven CS2 highlights with OBS Replay Buffer"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = ["aiohttp>=3.9,<4", "websockets>=14,<18"]
+
+[project.optional-dependencies]
+build = ["PyInstaller==6.19.0"]
 
 [project.scripts]
 autoclip = "autoclip.cli:main"

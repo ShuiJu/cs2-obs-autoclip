@@ -9,6 +9,8 @@ import tomllib
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 
+from .obs_config_reader import ObsSettings, read_obs_config
+
 
 @dataclass(frozen=True)
 class GsiConfig:
@@ -24,6 +26,7 @@ class ObsConfig:
     password: str = field(default="", repr=False)
     replay_buffer_seconds: float = 180.0
     auto_start_replay_buffer: bool = True
+    follow_local_settings: bool = False
 
 
 @dataclass(frozen=True)
@@ -139,8 +142,35 @@ def _load(path: Path) -> AppConfig:
     return config
 
 
+def local_settings(config: AppConfig, settings: ObsSettings) -> AppConfig:
+    """Prepare on-disk defaults without copying credentials or moving existing clips."""
+    obs = config.obs
+    if obs.host != "127.0.0.1":
+        return config
+    obs = replace(obs, follow_local_settings=True, port=settings.server_port or obs.port,
+                  replay_buffer_seconds=settings.replay_buffer_seconds or obs.replay_buffer_seconds,
+                  password="" if settings.server_password is not None else obs.password)
+    output = config.output
+    folder = output.output_dir
+    if (folder == OutputConfig.output_dir and not folder.exists()) or (
+        folder.is_absolute() and not folder.parent.is_dir()
+    ):
+        recording = settings.recording_path
+        base = recording / "CS2_Highlights" if recording and recording.is_dir() else OutputConfig.output_dir
+        output = replace(output, output_dir=base)
+    return replace(config, obs=obs, output=output)
+
+
 def load_config(path: Path) -> AppConfig:
     config = _load(path)
+    obs = config.obs
+    if obs.follow_local_settings and obs.host == "127.0.0.1":
+        settings = read_obs_config()
+        config = replace(config, obs=replace(
+            obs, port=settings.server_port or obs.port,
+            password=settings.server_password if settings.server_password is not None else obs.password,
+            replay_buffer_seconds=settings.replay_buffer_seconds or obs.replay_buffer_seconds,
+        ))
     if (password := os.environ.get("OBS_WEBSOCKET_PASSWORD")) is not None:
         config = replace(config, obs=replace(config.obs, password=password))
     return config
@@ -173,6 +203,15 @@ def write_config(path: Path, config: AppConfig) -> None:
 
 def generate_auth_token() -> str:
     return secrets.token_hex(16)
+
+
+def refresh_local_settings(path: Path, settings: ObsSettings) -> AppConfig:
+    # Never serialize runtime secrets, including OBS_WEBSOCKET_PASSWORD.
+    disk = _load(path)
+    updated = local_settings(disk, settings)
+    if updated != disk:
+        write_config(path, updated)
+    return load_config(path)
 
 
 def ensure_auth_token(path: Path, config: AppConfig) -> AppConfig:

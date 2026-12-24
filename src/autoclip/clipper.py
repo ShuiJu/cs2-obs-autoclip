@@ -30,17 +30,32 @@ _P = ParamSpec("_P")
 _T = TypeVar("_T")
 
 
+_DEFAULT_FFMPEG_SEARCH_DIRS = (
+    Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData/Local") / "Microsoft/WinGet/Links",
+    Path(os.environ.get("SystemDrive", "C:") + "/ffmpeg/bin"),
+    Path(os.environ.get("ProgramFiles", "C:/Program Files")) / "ffmpeg/bin",
+) if os.name == "nt" else ()
+
+
+def _resolve_tool(configured: str, name: str) -> str | None:
+    if configured:
+        command = os.path.expanduser(os.path.expandvars(configured))
+        if found := shutil.which(command):
+            return os.path.abspath(found)
+    if found := shutil.which(name):
+        return os.path.abspath(found)
+    for directory in _DEFAULT_FFMPEG_SEARCH_DIRS:
+        candidate = directory / f"{name}.exe"
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
 def resolve_media_tools(output: OutputConfig) -> tuple[str | None, str | None]:
-    """Return (FFmpeg, FFprobe); a configured executable overrides PATH discovery."""
+    """Prefer configured tools, rediscover missing executables after a move."""
     if output.trim_mode == "none":
         return None, None
-
-    def resolve(configured: str, default: str) -> str | None:
-        command = os.path.expanduser(os.path.expandvars(configured)) if configured else default
-        found = shutil.which(command)
-        return os.path.abspath(found) if found else None
-
-    return resolve(output.ffmpeg_path, "ffmpeg"), resolve(output.ffprobe_path, "ffprobe")
+    return _resolve_tool(output.ffmpeg_path, "ffmpeg"), _resolve_tool(output.ffprobe_path, "ffprobe")
 
 
 @dataclass(frozen=True, slots=True)

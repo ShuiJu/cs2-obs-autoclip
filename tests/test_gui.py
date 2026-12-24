@@ -115,6 +115,16 @@ def test_daemon_controller_uses_two_second_poll_and_healthz_compatibility(tmp_pa
     assert event[1]["status"] == {"legacy_healthz": True}
 
 
+def test_closing_dashboard_ends_worker_without_stopping_service():
+    controller = DaemonController(AppConfig(), None, __import__("queue").Queue())
+    with patch.object(controller, "_request", return_value=(200, {"ok": True})) as request:
+        controller.start()
+        controller.close()
+        controller.join(timeout=2)
+        assert not controller.is_alive()
+        assert all(call.args[0] != "/control/shutdown" for call in request.call_args_list)
+
+
 def test_daemon_controller_start_stop_bypasses_powershell_and_waits_by_pid(tmp_path):
     config = AppConfig()
     script = tmp_path / "Run-AutoClip.ps1"
@@ -144,7 +154,7 @@ def test_daemon_controller_start_stop_bypasses_powershell_and_waits_by_pid(tmp_p
         patch("autoclip.gui.read_jsonl_incremental", return_value=((1, 1), [])),
     ):
         controller._start()
-        controller._stop()
+        controller._stop_daemon()
 
     assert spawn.call_count == 1
     assert [call.kwargs["enabled"] for call in sync_task.call_args_list] == [True, False]
