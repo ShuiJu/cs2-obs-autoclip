@@ -11,6 +11,9 @@ from pathlib import Path
 
 from .obs_config_reader import ObsSettings, read_obs_config
 
+BUFFER_MARGIN_SEC = 3.0
+MIN_CS2_POLL_SEC = 0.5
+
 
 @dataclass(frozen=True)
 class GsiConfig:
@@ -27,6 +30,8 @@ class ObsConfig:
     replay_buffer_seconds: float = 180.0
     auto_start_replay_buffer: bool = True
     follow_local_settings: bool = False
+    exclusive_replay_saves: bool = False
+    capture_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -37,6 +42,11 @@ class RulesConfig:
     wingman_min_round_kills: int = 2
     fast_double_kill_window_sec: float = 0.0
     always_save_knife_or_zeus: bool = True
+    fast_triple_kill_window_sec: float = 0.0
+    headshot_streak_min: int = 0
+    perfect_headshot_min_kills: int = 0
+    awp_min_kills: int = 0
+    save_post_death_kill: bool = False
 
 
 @dataclass(frozen=True)
@@ -46,6 +56,7 @@ class TimingConfig:
     exit_frag_tail_sec: float = 1.5
     pre_kill_lead_sec: float = 5.0
     post_kill_tail_sec: float = 3.5
+    trim_mode: str = ""  # Empty inherits the original [output] setting.
 
 
 @dataclass(frozen=True)
@@ -75,6 +86,10 @@ class AppConfig:
     timing: TimingConfig = field(default_factory=TimingConfig)
     output: OutputConfig = field(default_factory=OutputConfig)
     system: SystemConfig = field(default_factory=SystemConfig)
+
+    def __post_init__(self) -> None:
+        if self.timing.trim_mode and self.output.trim_mode != self.timing.trim_mode:
+            object.__setattr__(self, "output", replace(self.output, trim_mode=self.timing.trim_mode))
 
 
 class ConfigError(ValueError):
@@ -127,19 +142,39 @@ def _load(path: Path) -> AppConfig:
     token = config.gsi.auth_token
     if not token.strip() or any(ord(char) < 32 or ord(char) == 127 for char in token):
         raise ConfigError("gsi.auth_token must not be blank or contain control characters")
-    if not config.obs.host or config.obs.replay_buffer_seconds <= 0:
-        raise ConfigError("OBS host and a positive replay buffer duration are required")
+    if not config.obs.host:
+        raise ConfigError("OBS host is required")
+    _validate_retention(config)
     if min(config.rules.min_round_kills, config.rules.wingman_min_round_kills) < 1:
         raise ConfigError("Round kill thresholds must be at least one")
     if not config.timing.trigger_on_round_end:
-        raise ConfigError("Phase 1 requires timing.trigger_on_round_end = true")
-    if config.output.trim_mode not in {"none", "full_round", "kills_window"}:
-        raise ConfigError("output.trim_mode must be none, full_round, or kills_window")
+        raise ConfigError("timing.trigger_on_round_end must be true. Immediate mid-round triggering is unsupported")
+    for key in ("headshot_streak_min", "perfect_headshot_min_kills", "awp_min_kills"):
+        if (minimum := getattr(config.rules, key)) and not 2 <= minimum <= 128:
+            raise ConfigError(f"rules.{key} must be zero (disabled) or 2..128")
+    if config.output.trim_mode not in {"none", "full_round", "kills_window", "smart"}:
+        raise ConfigError("trim_mode must be none, full_round, kills_window, or smart")
     if not config.system.cs2_process_name.strip():
         raise ConfigError("system.cs2_process_name must not be blank")
-    if config.system.cs2_poll_interval_sec <= 0:
-        raise ConfigError("system.cs2_poll_interval_sec must be positive")
-    return config
+    if config.system.cs2_poll_interval_sec < MIN_CS2_POLL_SEC:
+        raise ConfigError(f"system.cs2_poll_interval_sec must be at least {MIN_CS2_POLL_SEC:g}s")
+    base = Path(path).resolve().parent
+    output = config.output
+
+    def tool_path(value: str) -> str:
+        expanded = os.path.expanduser(os.path.expandvars(value))
+        if not expanded or Path(expanded).name == expanded:
+            return expanded  # executable name on PATH
+        return os.path.abspath(base / expanded)
+
+    return replace(config, output=replace(
+        output, output_dir=Path(os.path.abspath(base / output.output_dir)),
+        ffmpeg_path=tool_path(output.ffmpeg_path), ffprobe_path=tool_path(output.ffprobe_path)))
+
+
+def _validate_retention(config: AppConfig) -> None:
+    if config.obs.replay_buffer_seconds <= config.timing.pre_kill_lead_sec + BUFFER_MARGIN_SEC:
+        raise ConfigError(f"obs.replay_buffer_seconds must exceed timing.pre_kill_lead_sec + {BUFFER_MARGIN_SEC:g}s")
 
 
 def local_settings(config: AppConfig, settings: ObsSettings) -> AppConfig:
@@ -152,13 +187,15 @@ def local_settings(config: AppConfig, settings: ObsSettings) -> AppConfig:
                   password="" if settings.server_password is not None else obs.password)
     output = config.output
     folder = output.output_dir
-    if (folder == OutputConfig.output_dir and not folder.exists()) or (
-        folder.is_absolute() and not folder.parent.is_dir()
-    ):
+    # Only a fresh AppConfig has a relative default. Loaded destinations are
+    # absolute even when their volume is temporarily disconnected.
+    if folder == OutputConfig.output_dir:
         recording = settings.recording_path
-        base = recording / "CS2_Highlights" if recording and recording.is_dir() else OutputConfig.output_dir
-        output = replace(output, output_dir=base)
-    return replace(config, obs=obs, output=output)
+        if recording and recording.is_absolute() and recording.is_dir():
+            output = replace(output, output_dir=recording / "CS2_Highlights")
+    updated = replace(config, obs=obs, output=output)
+    _validate_retention(updated)
+    return updated
 
 
 def load_config(path: Path) -> AppConfig:
@@ -171,6 +208,7 @@ def load_config(path: Path) -> AppConfig:
             password=settings.server_password if settings.server_password is not None else obs.password,
             replay_buffer_seconds=settings.replay_buffer_seconds or obs.replay_buffer_seconds,
         ))
+        _validate_retention(config)
     if (password := os.environ.get("OBS_WEBSOCKET_PASSWORD")) is not None:
         config = replace(config, obs=replace(config.obs, password=password))
     return config

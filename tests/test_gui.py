@@ -3,12 +3,17 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-import time
-from unittest.mock import patch
+import queue
+import threading
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import pytest
 
-from autoclip.config import AppConfig, RulesConfig
+from autoclip.config import AppConfig, RulesConfig, load_config
+from autoclip.daemon_control import Daemon, EXIT_TIMEOUT
+from autoclip.obs_config_reader import ObsSettings
+from autoclip.service import AutoClipService
 from autoclip.gui import (
     AutoClipWindow,
     DaemonController,
@@ -44,7 +49,9 @@ def test_format_saved_time_prefers_iso_filename_mtime_epoch_and_rejects_monotoni
 
 
 def test_format_save_reason_is_chinese_and_reconstructs_all_requested_rules():
-    assert format_save_reason({"own_kills": 5, "own_hs_kills": 3}, RulesConfig()) == "五杀 ACE（3 爆头）"
+    assert format_save_reason({"own_kills": 5, "own_hs_kills": 3}, RulesConfig()) == "五杀（3 爆头）"
+    assert "ACE" in format_save_reason({"own_kills": 5, "map_mode": "competitive"})
+    assert "ACE" not in format_save_reason({"own_kills": 5, "map_mode": "casual"})
     assert format_save_reason({"own_kills": 3, "own_hs_kills": 0}, RulesConfig()) == "3 连杀"
     assert format_save_reason({"own_kills": 2, "own_hs_kills": 2, "map_mode": "scrimcomp2v2"}, RulesConfig()) == "搭档 2 连杀（2 爆头）"
     assert format_save_reason({"own_kills": 2, "own_hs_kills": 1, "special_tags": ["KNIFE"]}, RulesConfig()) == "刀杀高光 · 2 杀（1 爆头）"
@@ -101,22 +108,127 @@ def test_jsonl_incremental_cache_append_truncate_and_bad_lines(tmp_path):
     assert replaced == [{"filename": "replacement"}]
 
 
-def test_daemon_controller_uses_two_second_poll_and_healthz_compatibility(tmp_path):
-    config = AppConfig()
-    controller = DaemonController(config, None, __import__("queue").Queue())
-    responses = {"/status": (404, {}), "/healthz": (200, {})}
-    with patch.object(controller, "_request", side_effect=lambda suffix, method="GET": responses[suffix]):
-        with patch("autoclip.gui.read_jsonl_incremental", return_value=((1, 1), [])):
-            controller._poll()
-    assert controller.poll_interval == 2.0
-    event = controller.events.get_nowait()
-    assert event[0] == "snapshot"
-    assert event[1]["online"] is True
-    assert event[1]["status"] == {"legacy_healthz": True}
+def test_jsonl_retains_partial_utf8_and_detects_replacement_and_regrowth(tmp_path):
+    path = tmp_path / "highlights.jsonl"
+    first = b'{"n":1}\n'
+    second = '{"name":"录像"}'.encode()
+    path.write_bytes(first + second[:-3])
+    state, rows = read_jsonl_incremental(path)
+    assert rows == [{"n": 1}] and state.complete == len(first)
+    with path.open("ab") as stream:
+        stream.write(second[-3:])
+    state, rows = read_jsonl_incremental(path, state, rows)
+    assert rows == [{"n": 1}] and state.complete == len(first)
+    with path.open("ab") as stream:
+        stream.write(b"\r\n")
+    state, rows = read_jsonl_incremental(path, state, rows)
+    assert rows == [{"n": 1}, {"name": "录像"}] and state.complete == state.size
+
+    other = path.with_suffix(".new")
+    other.write_bytes(path.read_bytes().replace(b'"n":1', b'"n":2'))
+    os.utime(other, ns=(state.mtime_ns, state.mtime_ns))
+    other.replace(path)
+    state, rows = read_jsonl_incremental(path, state, rows)
+    assert rows[0] == {"n": 2}
+    path.write_bytes(b'{"n":3}\n' * 8)
+    _, rows = read_jsonl_incremental(path, state, rows)
+    assert rows == [{"n": 3}] * 8
+
+
+def test_jsonl_startup_reads_only_tail_and_reassembles_chunk_boundaries(tmp_path):
+    path = tmp_path / "highlights.jsonl"
+    with path.open("wb") as stream:
+        stream.seek(5 * 1024 * 1024)
+        stream.write(b"\n")
+        for n in range(150):
+            stream.write((json.dumps({"n": n, "s": "x" * 900}) + "\n").encode())
+    with path.open("rb") as stream:
+        with patch.object(Path, "open", return_value=stream), patch.object(stream, "read", wraps=stream.read) as read:
+            _, rows = read_jsonl_incremental(path)
+    assert [r["n"] for r in rows] == list(range(50, 150))
+    assert sum(call.args[0] for call in read.call_args_list) <= 128 + 2 * 65536
+
+
+def test_controller_replaces_snapshot_and_rejects_legacy_health():
+    worker = DaemonController(AppConfig(), None, queue.Queue())
+    with patch.object(worker, "_request", side_effect=[(404, {}), (200, {"ok": True})]) as request:
+        worker._poll()
+        worker._poll()
+    assert worker.poll_interval == 2.0
+    assert [call.args for call in request.call_args_list] == [("/status",), ("/status",)]
+    assert worker.events.get_nowait() == ("snapshot", None)
+    assert worker.events.empty()
+    assert worker.take_snapshot()["daemon"] == "incompatible"
+    assert worker.take_snapshot() is None
+
+
+def test_root_visibility_coalesces_refresh_and_hidden_worker_blocks():
+    waits = queue.Queue()
+
+    class Commands(queue.Queue):
+        def get(self, block=True, timeout=None):
+            waits.put(timeout)
+            return super().get(block, timeout)
+
+    worker = DaemonController(AppConfig(), None, queue.Queue())
+    worker.commands = Commands()
+    worker._poll = Mock()
+    window = AutoClipWindow.__new__(AutoClipWindow)
+    window.root = Mock()
+    window.worker = worker
+    window._after, window._destroyed = None, False
+    root, child = SimpleNamespace(widget=window.root), SimpleNamespace(widget=object())
+    for _ in range(35):
+        window._on_map(child)
+    assert worker.paused.is_set() and worker.commands.empty()
+    for _ in range(35):
+        window._on_map(root)
+        window._on_unmap(child)
+        worker.command("refresh")
+    assert worker.commands.qsize() == 1
+    window.root.after.assert_called_once()
+    worker.start()
+    try:
+        assert 0 <= waits.get(timeout=2) <= worker.poll_interval
+        assert 0 < waits.get(timeout=2) <= worker.poll_interval
+        worker._poll.assert_called_once()
+        window._on_unmap(root)
+        assert waits.get(timeout=2) is None
+        window.root.after_cancel.assert_called_once()
+        worker.command("refresh")
+        window._on_map(child)
+        assert worker.commands.empty()
+        window._on_map(root)
+        assert 0 < waits.get(timeout=2) <= worker.poll_interval
+        assert worker._poll.call_count == 2
+    finally:
+        worker.close()
+        worker.join(2)
+
+
+def test_worker_survives_missing_folder_and_runs_setup_off_tk(tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text('[output]\ntrim_mode="none"')
+    worker = DaemonController(load_config(path), path, queue.Queue())
+    with (
+        patch("autoclip.gui.find_cs2_cfg_dir", side_effect=threading.current_thread),
+        patch("autoclip.gui.read_obs_config", return_value=ObsSettings()),
+    ):
+        worker.start()
+        try:
+            worker.command("open-folder")
+            worker.command("setup")
+            assert worker.events.get(timeout=2)[0] == "message"
+            kind, value = worker.events.get(timeout=2)
+            assert kind == "proposal" and value[2] is worker
+            assert worker.is_alive()
+        finally:
+            worker.close()
+            worker.join(2)
 
 
 def test_closing_dashboard_ends_worker_without_stopping_service():
-    controller = DaemonController(AppConfig(), None, __import__("queue").Queue())
+    controller = DaemonController(AppConfig(), None, queue.Queue())
     with patch.object(controller, "_request", return_value=(200, {"ok": True})) as request:
         controller.start()
         controller.close()
@@ -126,49 +238,47 @@ def test_closing_dashboard_ends_worker_without_stopping_service():
 
 
 def test_daemon_controller_start_stop_bypasses_powershell_and_waits_by_pid(tmp_path):
-    config = AppConfig()
-    script = tmp_path / "Run-AutoClip.ps1"
-    script.write_text("", encoding="utf-8")
-    controller = DaemonController(config, script, __import__("queue").Queue())
-    controller.config_path = tmp_path / "config.toml"
-
-    class FakeProc:
-        pid = 42424
-
-        def poll(self):
-            return None
-
-        def wait(self, timeout=None):
-            return 0
-
-    responses = iter([
-        (0, {}),
-        (200, {"ok": True, "pid": 42424}),
-        (200, {"ok": True, "stopping": True}),
-    ])
+    path = tmp_path / "config.toml"
+    path.write_text('[gsi]\nauth_token="fixture"')
+    config = load_config(path)
+    controller = DaemonController(config, path, queue.Queue())
+    status = AutoClipService(config, config_path=path).status()
+    status.update(pid=42424, live=True, workers=dict.fromkeys(("obs", "clip", "save", "cs2", "recovery"), True))
+    responses = [(0, {}), (200, status), (200, status), (200, {"stopping": True})]
     with (
-        patch.object(controller, "_request", side_effect=lambda suffix, method="GET", **kw: next(responses)) as req,
-        patch.object(controller, "_spawn_daemon", return_value=FakeProc()) as spawn,
-        patch.object(controller, "_sync_scheduled_task", return_value=FakeProc()) as sync_task,
-        patch("autoclip.gui._wait_pid_exit", return_value=True) as wait_pid,
-        patch("autoclip.gui.read_jsonl_incremental", return_value=((1, 1), [])),
+        patch.object(controller, "_request", side_effect=responses) as req,
+        patch.object(controller, "_spawn_daemon") as spawn,
+        patch.object(controller, "_sync_scheduled_task", return_value=False) as sync_task,
+        patch("autoclip.daemon_control._wait_pid_exit", return_value=True) as wait_pid,
     ):
         controller._start()
+        assert controller.take_snapshot()["online"]
         controller._stop_daemon()
-
-    assert spawn.call_count == 1
+        assert controller.take_snapshot()["daemon"] == "absent"
+    spawn.assert_called_once()
     assert [call.kwargs["enabled"] for call in sync_task.call_args_list] == [True, False]
-    wait_pid.assert_called_once_with(42424, timeout=3.0)
-    assert req.call_count == 3
-    events = []
-    while not controller.events.empty():
-        events.append(controller.events.get_nowait())
-    snapshots = [payload for kind, payload in events if kind == "snapshot"]
-    assert [snap["online"] for snap in snapshots] == [True, False]
+    assert EXIT_TIMEOUT > 15
+    wait_pid.assert_called_once_with(42424, timeout=EXIT_TIMEOUT)
+    assert req.call_args.args == (f"/control/shutdown?instance={status['instance_id']}", "POST")
+
+
+def test_apply_requires_stopped_service_and_unchanged_config(tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text('[gsi]\nauth_token="fixture"')
+    worker = DaemonController(load_config(path), path, queue.Queue())
+    with patch.object(worker, "inspect", return_value=Daemon("running")):
+        with pytest.raises(OSError, match="running"):
+            worker._dispatch(("apply", (None, None, False)))
+    path.write_text("[gsi]\nport=40001")
+    with patch.object(worker, "inspect", return_value=Daemon("absent")):
+        with pytest.raises(ValueError, match="外部更改"):
+            worker._dispatch(("apply", (None, None, False)))
+    assert load_config(path).gsi.port == 40001
 
 
 @pytest.mark.skipif(os.name != "nt" and not os.environ.get("DISPLAY"), reason="Tk display unavailable")
-def test_real_window_states_geometry_selection_and_cleanup(tmp_path):
+def test_real_window_states_geometry_selection_and_cleanup(tmp_path, monkeypatch):
+    monkeypatch.setattr(DaemonController, "_poll", lambda self: None)
     config = AppConfig()
     window = AutoClipWindow(config, tmp_path / "config.toml")
     try:
@@ -179,24 +289,23 @@ def test_real_window_states_geometry_selection_and_cleanup(tmp_path):
         fixed_width = sum(window.table.column(name, "width") for name in ("time", "map_round", "duration"))
         assert window.table.column("duration", "width") >= window.table.column("duration", "minwidth")
         assert fixed_width + window.table.column("reason", "width") <= window.table.winfo_width()
-        window._snapshot({"online": False, "status": {}, "json_state": (1, 1), "records": []})
+        window._snapshot({"online": False, "status": {}, "json_state": (1, 1), "rows": []})
         window.root.update_idletasks()
         assert window.empty_label.winfo_ismapped()
-        window._snapshot({
-            "online": True,
-            "status": {"obs_connected": True, "replay_buffer_active": True, "last_gsi_age_sec": 1,
-                       "current_map": "de_dust2", "current_mode": "competitive", "current_phase": "live",
-                       "current_round": 18, "current_kills": 3},
-            "json_state": (2, 2),
-            "records": [{"filename": "a.mp4", "map_name": "de_dust2", "round_num": 18, "own_kills": 3}],
-        })
-        item = window.table.get_children()[0]
-        window.table.selection_set(item)
-        window._snapshot({
-            "online": True, "status": {"obs_connected": True, "replay_buffer_active": True, "last_gsi_age_sec": 1},
-            "json_state": (3, 3), "records": [{"filename": "a.mp4", "map_name": "de_dust2", "round_num": 18, "own_kills": 3},
-                                                {"filename": "b.mp4", "map_name": "de_dust2", "round_num": 19, "own_kills": 5}],
-        })
+        status = {"obs_connected": True, "replay_buffer_active": False, "last_gsi_age_sec": 16,
+                  "current_map": "de_dust2", "current_mode": "competitive", "current_phase": "live",
+                  "map_phase": "warmup", "current_round": 18, "current_kills": 3}
+        window._snapshot({"online": True, "status": status})
+        assert "缓存未开" in window.obs_value_var.get()
+        assert "热身" in window.cs2_value_var.get()
+        status.update(map_phase="live", replay_buffer_active=True)
+        rows = [(name, format_highlight({"filename": name})) for name in ("a.mp4", "b.mp4")]
+        with patch.object(Path, "stat", side_effect=AssertionError("disk access on Tk")):
+            window._snapshot({"online": True, "status": status, "json_state": (2, 2), "rows": rows[:1]})
+            assert "进行中" in window.cs2_sub_var.get()
+            assert "缓存已就绪" in window.obs_value_var.get()
+            window.table.selection_set(window.table.get_children()[0])
+            window._snapshot({"online": True, "status": status, "json_state": (3, 3), "rows": rows})
         assert window.row_file[window.table.selection()[0]] == "a.mp4"
         for button in (window.start_button, window.stop_button, window.play_button, window.locate_button):
             assert button.winfo_exists()

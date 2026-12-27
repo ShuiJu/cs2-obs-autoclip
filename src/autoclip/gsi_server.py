@@ -14,7 +14,7 @@ def _invalid_constant(value: str) -> None:
 
 
 class GsiServer:
-    def __init__(self, config: GsiConfig, on_payload: Callable[[dict], None], *,
+    def __init__(self, config: GsiConfig, on_payload: Callable[[dict], bool | None], *,
                  status: Callable[[], Mapping[str, object]] | None = None,
                  on_shutdown: Callable[[], None] | None = None) -> None:
         if config.host != "127.0.0.1":
@@ -72,11 +72,15 @@ class GsiServer:
             token.encode("utf-8", errors="surrogatepass"), self._token
         ):
             return web.json_response({"error": "invalid token"}, status=403)
-        self._on_payload(payload)
+        if self._shutdown_requested or self._on_payload(payload) is False:
+            return web.json_response({"error": "service not accepting GSI"}, status=503)
         return web.json_response({"ok": True})
 
     async def _health(self, request: web.Request) -> web.Response:
-        return web.json_response({"ok": True})
+        status = self._status() if self._status is not None else {"ok": True}
+        # The public endpoint must never expose paths or private match data.
+        health = {key: status[key] for key in ("ok", "live", "ready", "degraded", "workers") if key in status}
+        return web.json_response(health, status=200 if health["ok"] else 503)
 
     @staticmethod
     def _bearer(request: web.Request) -> str | None:
@@ -112,6 +116,9 @@ class GsiServer:
             token = auth.get("token") if isinstance(auth, dict) else payload.get("token")
         if not self._authorized(request, token):
             return web.json_response({"error": "invalid token"}, status=403)
+        instance = request.query.get("instance")
+        if instance is not None and (self._status is None or self._status().get("instance_id") != instance):
+            return web.json_response({"error": "instance changed"}, status=409)
         if not self._shutdown_requested:
             self._shutdown_requested = True
             if self._on_shutdown is not None:

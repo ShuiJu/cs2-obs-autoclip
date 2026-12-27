@@ -1,4 +1,4 @@
-"""Windows single-file entry point."""
+"""Installed Windows application entry point."""
 
 import sys
 

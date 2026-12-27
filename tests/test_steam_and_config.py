@@ -140,6 +140,9 @@ def test_install_gsi_is_idempotent_and_updates_only_its_file(tmp_path):
     target = install_gsi(tmp_path, config)
     assert target == tmp_path / GSI_FILENAME
     assert '"http://127.0.0.1:41020/gsi"' in target.read_text(encoding="utf-8")
+    subscriptions = _parse_keyvalues(target.read_text(encoding="utf-8"))
+    assert next(iter(subscriptions.values()))["data"] == dict.fromkeys(
+        ("provider", "map", "round", "player_id", "player_state", "player_weapons"), "1")
     assert read_installed_token(tmp_path) == token
 
     # Force an old timestamp so an unnecessary rewrite is visible on any FS.
@@ -238,10 +241,42 @@ def test_read_obs_config_falls_back_deterministically_and_ignores_bad_data(tmp_p
     _put(tmp_path / "basic/profiles/Beta/basic.ini", "[SimpleOutput]\nRecRBTime=90\n")
     _put(tmp_path / "basic/profiles/alpha/basic.ini", "[SimpleOutput]\nRecRBTime=nan\n")
     _put(tmp_path / "basic/profiles/000/bad.ini", "[SimpleOutput]\nRecRBTime=30\n")
+    unresolved = read_obs_config(tmp_path)
+    assert unresolved.profile_unresolved and unresolved.replay_buffer_seconds is None
+    (tmp_path / "user.ini").unlink()
     assert read_obs_config(tmp_path) == ObsSettings(profile="alpha")
     _put(tmp_path / "plugin_config/obs-websocket/config.json", "not JSON")
     _put(tmp_path / "basic/profiles/alpha/basic.ini", "not INI")
     assert read_obs_config(tmp_path) == ObsSettings(replay_buffer_seconds=90.0, profile="Beta")
+
+
+def test_legacy_websocket_and_unresolvable_selected_profile(tmp_path):
+    _put(tmp_path / "global.ini", "[OBSWebSocket]\nServerEnabled=true\nServerPort=4517\nServerPassword=example\n"
+         "[Basic]\nProfile=Main\nProfileDir=Missing\n")
+    _put(tmp_path / "basic/profiles/Other/basic.ini", "[SimpleOutput]\nRecRBTime=45")
+    settings = read_obs_config(tmp_path)
+    assert (settings.server_enabled, settings.server_port, settings.server_password) == (True, 4517, "example")
+    assert settings.profile == "Main" and settings.profile_unresolved
+    assert settings.replay_buffer_seconds is None
+    _put(tmp_path / "plugin_config/obs-websocket/config.json", '{"server_port": 4567}')
+    _put(tmp_path / "basic/profiles/Missing/basic.ini", "[Video]\nAutoRemux=true\n"
+         "[AdvOut]\nRecRBSize=512\n[Output]\nOverwriteIfExists=true\nFilenameFormatting=%CCYY")
+    settings = read_obs_config(tmp_path)
+    assert settings.server_port == 4567 and settings.server_password is None
+    assert settings.memory_mb == 512 and settings.auto_remux and settings.overwrite
+
+
+def test_relative_paths_use_config_directory_and_unsupported_trigger_is_rejected(tmp_path, monkeypatch):
+    path = _put(tmp_path / "app/config.toml", '[output]\noutput_dir="../data/./sub/../clips"\n'
+                'ffmpeg_path="tools/../bin/ffmpeg.exe"\nffprobe_path="ffprobe"')
+    monkeypatch.chdir(tmp_path.parent)
+    output = load_config(path).output
+    assert output.output_dir == tmp_path / "data/clips"
+    assert output.ffmpeg_path == str(tmp_path / "app/bin/ffmpeg.exe")
+    assert output.ffprobe_path == "ffprobe"
+    _put(path, "[timing]\ntrigger_on_round_end=false")
+    with pytest.raises(ValueError, match="trigger_on_round_end"):
+        load_config(path)
 
 
 def test_moving_to_new_pc_follows_obs_without_copying_secrets_or_resetting_rules(tmp_path, monkeypatch):
@@ -261,7 +296,7 @@ def test_moving_to_new_pc_follows_obs_without_copying_secrets_or_resetting_rules
     assert settings.replay_enabled is True
     updated = refresh_local_settings(path, settings)
     assert updated.gsi.auth_token == "keep" and updated.rules.min_round_kills == 4
-    assert updated.output.output_dir == recording / "CS2_Highlights"
+    assert updated.output.output_dir == old
     assert updated.obs.password == "env-only" and updated.obs.replay_buffer_seconds == 150
     assert tomllib.loads(path.read_text(encoding="utf-8"))["obs"]["password"] == ""
     monkeypatch.delenv("OBS_WEBSOCKET_PASSWORD")
@@ -287,6 +322,29 @@ def test_config_partial_defaults_and_password_override(tmp_path, monkeypatch):
     assert "env-fixture" not in repr(config)
     monkeypatch.delenv("OBS_WEBSOCKET_PASSWORD")
     assert load_config(path).obs.password == "file-fixture"
+
+
+def test_smart_override_and_opt_in_rules(tmp_path):
+    path = _put(tmp_path / "config.toml", '[timing]\ntrim_mode = "smart"\n[rules]\nawp_min_kills = 2')
+    config = load_config(path)
+    assert config.timing.trim_mode == config.output.trim_mode == "smart"
+    assert config.rules.awp_min_kills == 2 and config.rules.fast_triple_kill_window_sec == 0
+    path.write_text("[rules]\nheadshot_streak_min = 1")
+    with pytest.raises(ValueError, match="headshot_streak_min"):
+        load_config(path)
+
+
+def test_capture_timing_limits_apply_to_disk_and_followed_obs_profile(tmp_path, monkeypatch):
+    path = _put(tmp_path / "config.toml", "[system]\ncs2_poll_interval_sec=0.01\n")
+    with pytest.raises(ValueError, match="cs2_poll_interval_sec"):
+        load_config(path)
+    _put(path, "[obs]\nreplay_buffer_seconds=8\n")
+    with pytest.raises(ValueError, match="replay_buffer_seconds"):
+        load_config(path)
+    _put(path, "[obs]\nfollow_local_settings=true\n")
+    monkeypatch.setattr("autoclip.config.read_obs_config", lambda: ObsSettings(replay_buffer_seconds=7))
+    with pytest.raises(ValueError, match="replay_buffer_seconds"):
+        load_config(path)
 
 
 def test_config_round_trips_paths_sequences_and_escaped_strings(tmp_path, monkeypatch):

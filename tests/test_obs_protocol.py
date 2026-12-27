@@ -7,7 +7,7 @@ import pytest
 from websockets.asyncio.server import serve
 
 from autoclip.config import ObsConfig
-from autoclip.obs_ws import ObsClient, ObsError
+from autoclip.obs_ws import ObsClient, ObsError, ObsState, SaveAttempt
 
 
 AUTH = {
@@ -34,13 +34,14 @@ async def send(ws, op, **data):
     await ws.send(json.dumps({"op": op, "d": data}))
 
 
-async def handshake(ws, *, auth=False):
+async def handshake(ws, *, auth=False, active=True):
     await send(ws, 0, rpcVersion=1, **({"authentication": AUTH} if auth else {}))
     expected = {"rpcVersion": 1, "eventSubscriptions": 64}
     if auth:
         expected["authentication"] = AUTH_RESPONSE
     assert json.loads(await ws.recv()) == {"op": 1, "d": expected}
     await send(ws, 2, negotiatedRpcVersion=1)
+    await respond(ws, await receive(ws, "GetReplayBufferStatus"), outputActive=active)
 
 
 async def receive(ws, kind):
@@ -140,11 +141,10 @@ def test_startup_waits_for_active_and_serializes_saves_with_event_before_ack():
         acknowledge = asyncio.Event()
 
         async def script(ws):
-            await handshake(ws)
-            await respond(ws, await receive(ws, "GetReplayBufferStatus"), outputActive=False)
+            await handshake(ws, active=False)
             await respond(ws, await receive(ws, "StartReplayBuffer"))
-            await respond(ws, await receive(ws, "GetReplayBufferStatus"), outputActive=False)
-            await respond(ws, await receive(ws, "GetReplayBufferStatus"), outputActive=True)
+            await send(ws, 5, eventType="ReplayBufferStateChanged",
+                       eventData={"outputActive": True, "outputState": "OBS_WEBSOCKET_OUTPUT_STARTED"})
             first = await receive(ws, "SaveReplayBuffer")
             await send(ws, 5, eventType="RecordStateChanged", eventIntent=64,
                        eventData={"savedReplayPath": "unrelated.mkv"})
@@ -181,44 +181,31 @@ def test_startup_waits_for_active_and_serializes_saves_with_event_before_ack():
     run(scenario)
 
 
-@pytest.mark.parametrize("auto,active,start_code,second_code", [
-    (False, False, None, None),  # No status/start on connect or on a failed save.
-    (True, True, None, None),    # Don't retry a rejection while the output is active.
-    (True, False, 501, None),    # A failed start must be reported, not ignored.
-    (True, False, 500, 100),     # Another client started OBS during recovery.
-    (True, False, 100, 501),     # A second failure must not trigger more recovery.
-    (True, False, 100, 100),
+@pytest.mark.parametrize("auto,active,start_code", [
+    (False, False, None), (True, True, None), (True, False, 501),
+    (True, False, 500), (True, False, 100),
 ])
-def test_save_rejection_retries_only_after_inactive_status(auto, active, start_code, second_code):
+def test_save_rejection_never_saves_empty_restarted_buffer(auto, active, start_code):
     async def scenario():
         async def script(ws):
             await handshake(ws)
-            if auto:
-                await respond(ws, await receive(ws, "GetReplayBufferStatus"), outputActive=True)
-            first = await receive(ws, "SaveReplayBuffer")
-            await respond(ws, first, code=501, comment="original rejection")
-            if auto:
-                await respond(ws, await receive(ws, "GetReplayBufferStatus"), outputActive=active)
+            await respond(ws, await receive(ws, "SaveReplayBuffer"), code=501, comment="original rejection")
+            await respond(ws, await receive(ws, "GetReplayBufferStatus"), outputActive=active)
             if start_code is not None:
                 await respond(ws, await receive(ws, "StartReplayBuffer"), code=start_code, comment="start response")
-            if start_code == 100:
-                await respond(ws, await receive(ws, "GetReplayBufferStatus"), outputActive=True)
-            if second_code is not None:
-                second = await receive(ws, "SaveReplayBuffer")
-                assert second["requestId"] != first["requestId"]
-                await respond(ws, second, code=second_code, comment="retry rejection")
-                if second_code == 100:
-                    await saved(ws, "retried.mkv")
+                if start_code != 501:
+                    await respond(ws, await receive(ws, "GetReplayBufferStatus"), outputActive=True)
             await respond(ws, await receive(ws, "GetVersion"))
 
         async with mock_obs(script, auto_start_replay_buffer=auto) as client, client:
-            if second_code == 100:
-                assert await client.save_replay_buffer() == Path("retried.mkv")
-            else:
-                message = ("retry rejection" if second_code else
-                           "start response" if start_code else "original rejection")
-                with pytest.raises(ObsError, match=message):
-                    await client.save_replay_buffer()
+            attempt = SaveAttempt(earliest_at=0)
+            with pytest.raises(ObsError, match="start response" if start_code == 501 else "original rejection"):
+                await client.save_replay_buffer(attempt=attempt)
+            assert attempt.rejected and not attempt.uncertain
+            if active or start_code in {100, 500}:
+                assert client.replay_buffer_active
+                with pytest.raises(ObsError, match="restarted"):
+                    await client.save_replay_buffer(attempt=SaveAttempt(earliest_at=0))
             assert await client.request("GetVersion") == {}
 
     run(scenario)
@@ -307,8 +294,7 @@ def test_supervisor_reconnects_rechecks_output_and_recovers_abandoned_save(late_
             nonlocal connections
             connections += 1
             number = connections
-            await handshake(ws)
-            await respond(ws, await receive(ws, "GetReplayBufferStatus"), outputActive=number == 1)
+            await handshake(ws, active=number == 1)
             if number == 1:
                 first_ready.set()
                 await receive(ws, "SaveReplayBuffer")
@@ -404,5 +390,75 @@ def test_close_interrupts_supervisor_during_handshake():
             finally:
                 supervisor.cancel()
                 await asyncio.gather(supervisor, return_exceptions=True)
+
+    run(scenario)
+
+
+@pytest.mark.parametrize("exclusive,foreign", [(False, False), (True, False), (True, True)])
+def test_broadcast_is_owned_only_for_uncontested_exclusive_saves(exclusive, foreign):
+    async def scenario():
+        async def script(ws):
+            await handshake(ws)
+            request = await receive(ws, "SaveReplayBuffer")
+            if foreign:
+                await saved(ws, "other.mkv")
+            await saved(ws, "capture.mkv")
+            await respond(ws, request)
+            request = await receive(ws, "SaveReplayBuffer")
+            await respond(ws, request)
+            await saved(ws, "next.mkv")
+
+        async with mock_obs(script, exclusive_replay_saves=exclusive) as client, client:
+            attempt = SaveAttempt()
+            if foreign:
+                with pytest.raises(ObsError, match="Multiple"):
+                    await client.save_replay_buffer(attempt=attempt)
+            else:
+                assert await client.save_replay_buffer(attempt=attempt) == Path("capture.mkv")
+            assert attempt.owned == (exclusive and not foreign)
+            following = SaveAttempt()
+            assert await client.save_replay_buffer(attempt=following) == Path("next.mkv")
+            assert following.owned == (exclusive and not foreign)
+            assert following.generation != attempt.generation
+
+    run(scenario)
+
+
+def test_state_events_and_wire_times_with_manual_buffer_and_event_before_reply():
+    async def scenario():
+        now = 10.0
+
+        async def script(ws):
+            nonlocal now
+            await handshake(ws, active=False)
+            probe = await receive(ws, "GetVersion")
+            await send(ws, 5, eventType="ReplayBufferStateChanged", eventData={"outputActive": True})
+            await respond(ws, probe)
+            save = await receive(ws, "SaveReplayBuffer")
+            now = 12.0
+            await saved(ws, "wire.mkv")
+            await respond(ws, await receive(ws, "GetVersion"))
+            await respond(ws, await receive(ws, "GetVersion"))
+            await respond(ws, save)
+            probe = await receive(ws, "GetVersion")
+            await send(ws, 5, eventType="ReplayBufferStateChanged", eventData={"outputActive": False})
+            await respond(ws, probe)
+
+        async with mock_obs(script, clock=lambda: now, auto_start_replay_buffer=False) as client, client:
+            assert client.state is ObsState.BUFFER_DISABLED
+            await client.request("GetVersion")
+            assert client.state is ObsState.BUFFER_ACTIVE
+            attempt = SaveAttempt(earliest_at=10, expires_at=12)
+            now = 11.0
+            task = asyncio.create_task(client.save_replay_buffer(attempt=attempt))
+            await asyncio.sleep(0)
+            await client.request("GetVersion")
+            assert client.state is ObsState.CAPTURE_PENDING and attempt.event_at == 12
+            now = 13.0
+            await client.request("GetVersion")
+            assert await task == Path("wire.mkv")
+            assert (attempt.submitted_at, attempt.acknowledged_at) == (11, 13)
+            await client.request("GetVersion")
+            assert client.state is ObsState.BUFFER_INTERRUPTED and not client.replay_buffer_active
 
     run(scenario)

@@ -11,22 +11,40 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
+    env:
+      PYTHONUTF8: '1'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
           architecture: x64
+      - name: Verify release version
+        id: version
+        shell: python
+        run: |
+          import os, tomllib
+          from pathlib import Path
+          version = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+          tag = os.environ["GITHUB_REF_NAME"]
+          if os.environ["GITHUB_EVENT_NAME"] == "push" and tag != f"v{version}":
+              raise SystemExit(f"Tag {tag} does not match v{version} in pyproject.toml")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              print(f"setup=dist/CS2-OBS-AutoClip-{version}-windows-x64-Setup.exe", file=output)
       - name: Install build dependencies
-        run: python -m pip install -e ".[build]" pytest
+        run: python -m pip install -c packaging/constraints.txt -e ".[build]" pytest
       - name: Test
-        run: python -m pytest -q
+        run: python -m pytest -q -W error
       - name: Build installer
         run: python packaging/build_installer.py
+      - name: Verify SHA-256 and smoke-test the installed application
+        run: python packaging/smoke_test.py
       - uses: actions/upload-artifact@v4
         with:
           name: windows-x64
-          path: dist/*-Setup.exe*
+          path: |
+            ${{ steps.version.outputs.setup }}
+            ${{ steps.version.outputs.setup }}.sha256
           if-no-files-found: error
 
   release:
@@ -36,6 +54,9 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           name: windows-x64
@@ -46,4 +67,11 @@ jobs:
           setup="CS2-OBS-AutoClip-${GITHUB_REF_NAME#v}-windows-x64-Setup.exe"
           test -f "$setup"
           sha256sum --check "$setup.sha256"
-          gh release create "$GITHUB_REF_NAME" "$setup" "$setup.sha256" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
+          notes=".github/releases/$GITHUB_REF_NAME.md"
+          args=(--generate-notes)
+          if test -f "$notes"; then
+            title=$(head -n 1 "$notes" | sed 's/^# //')
+            tail -n +3 "$notes" > "$RUNNER_TEMP/notes.md"
+            args=(--title "$title" --notes-file "$RUNNER_TEMP/notes.md")
+          fi
+          gh release create "$GITHUB_REF_NAME" "$setup" "$setup.sha256" --repo "$GITHUB_REPOSITORY" --verify-tag "${args[@]}"

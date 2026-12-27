@@ -3,6 +3,7 @@ RequestExecutionLevel user
 !include "MUI2.nsh"
 !include "x64.nsh"
 !include "WinVer.nsh"
+!include "FileFunc.nsh"
 
 !define APP "CS2-OBS-AutoClip"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP}"
@@ -56,8 +57,14 @@ FunctionEnd
 
 Section "AutoClip"
   SetOutPath "$INSTDIR"
-  File "..\dist\${APP}.exe"
+  File /r "..\dist\${APP}\*.*"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
+  ; A private /D= installation can opt out of all user-wide integration.
+  ${GetParameters} $0
+  ${GetOptions} $0 "/NOINTEGRATION" $1
+  IfErrors register
+  Goto done
+register:
   CreateShortcut "$SMPROGRAMS\${APP}.lnk" "$INSTDIR\${APP}.exe"
   CreateShortcut "$DESKTOP\${APP}.lnk" "$INSTDIR\${APP}.exe"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayName" "${APP}"
@@ -68,6 +75,7 @@ Section "AutoClip"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "QuietUninstallString" '"$INSTDIR\Uninstall.exe" /S'
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoModify" 1
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoRepair" 1
+done:
 SectionEnd
 
 Function un.onInit
@@ -75,12 +83,24 @@ Function un.onInit
 FunctionEnd
 
 Section "Uninstall"
-  IfFileExists "$LOCALAPPDATA\${APP}\config.toml" 0 +2
-    ExecWait '"$INSTDIR\${APP}.exe" uninstall-gsi'
+  ; Only the registered installation owns shortcuts and the live GSI config.
+  ReadRegStr $1 HKCU "${UNINSTALL_KEY}" "InstallLocation"
+  StrCmp $1 "$INSTDIR" 0 files
+  IfFileExists "$LOCALAPPDATA\${APP}\config.toml" 0 cleanup
+  ClearErrors
+  ExecWait '"$INSTDIR\${APP}.exe" uninstall-gsi --config "$LOCALAPPDATA\${APP}\config.toml"' $0
+  IfErrors gsi_failed
+  IntCmp $0 0 cleanup
+gsi_failed:
+  MessageBox MB_OK|MB_ICONSTOP "无法完成 CS2 GSI 清理。请检查本机配置和文件权限后重试。" /SD IDOK
+  SetErrorLevel 1
+  Abort
+cleanup:
   Delete "$SMPROGRAMS\${APP}.lnk"
   Delete "$DESKTOP\${APP}.lnk"
   DeleteRegKey HKCU "${UNINSTALL_KEY}"
-  Delete "$INSTDIR\${APP}.exe"
+files:
+  !include "..\build\runtime-uninstall.nsh"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"
 SectionEnd

@@ -13,7 +13,7 @@ from autoclip import cli
 from autoclip.cli import main
 from autoclip.clipper import Clipper
 from autoclip.config import AppConfig, ConfigError, GsiConfig, ObsConfig, OutputConfig, TimingConfig, load_config
-from autoclip.cs2_detector import Cs2ExitGate, ProcessDetector, Win32ProcessDetector
+from autoclip.cs2_detector import Cs2ExitGate, ProcessDetector, ProcessState, Win32ProcessDetector
 from autoclip.service import AutoClipService
 from autoclip.gui import read_jsonl_incremental
 from autoclip.steam_locator import read_installed_token
@@ -76,7 +76,7 @@ class FakeClipper:
         self.calls = []
         self.called = asyncio.Event()
 
-    async def process(self, replay, ctx, saved_at):
+    async def process(self, replay, ctx, saved_at, *, saved_at_wall=None):
         self.calls.append((replay, ctx, saved_at))
         self.called.set()
         return replay
@@ -113,10 +113,10 @@ def test_cs2_gate_releases_a_batch_once_and_non_windows_detector_is_safe(monkeyp
 
     asyncio.run(asyncio.wait_for(scenario(), 1), debug=True)
     monkeypatch.setattr("autoclip.cs2_detector.os.name", "posix")
-    assert Win32ProcessDetector().is_running() is False
+    assert Win32ProcessDetector().is_running() is ProcessState.UNKNOWN
 
 
-def test_detector_exception_is_safe_fallback():
+def test_detector_exception_defers_until_confirmed_absent():
     class BrokenDetector(ProcessDetector):
         def is_running(self):
             raise OSError("test failure")
@@ -124,8 +124,13 @@ def test_detector_exception_is_safe_fallback():
     async def scenario():
         gate = Cs2ExitGate(BrokenDetector(), interval=0.01)
         await gate.start()
-        assert gate.cs2_running is False
-        assert gate.defer() is None
+        assert gate.state is ProcessState.UNKNOWN
+        permit = gate.defer()
+        assert permit is not None and not permit.done()
+        gate.detector = FakeProcessDetector(False)
+        await gate.refresh()
+        await gate.wait_for_clip(permit)
+        assert gate.can_clip
         await gate.close()
 
     asyncio.run(asyncio.wait_for(scenario(), 1), debug=True)
@@ -158,13 +163,14 @@ def test_save_is_immediate_but_clip_waits_for_cs2_exit(tmp_path):
                     assert await post(session, url, payload("live", 0)) == 200
                     assert await post(session, url, payload("over", 1, 4, 2)) == 200
                 await asyncio.wait_for(obs.first_save.wait(), 1)
-                await asyncio.sleep(0.03)
+                await asyncio.wait_for(service._cs2_gate.blocked.wait(), 1)
                 assert not clipper.calls
                 assert service.status()["pending_clips"] == 1
                 assert service.status()["clip_deferred"] is True
                 detector.running = False
                 await asyncio.wait_for(clipper.called.wait(), 1)
                 assert len(clipper.calls) == 1
+                await service._replays.join()
                 assert service.status()["pending_clips"] == 0
             finally:
                 await service.stop(flush=False)
@@ -177,7 +183,7 @@ def test_authenticated_status_and_shutdown_control(tmp_path):
         obs.release_first.set()
         async with serve(obs.handler, "127.0.0.1", 0) as server:
             settings = config(tmp_path, server.sockets[0].getsockname()[1])
-            service = AutoClipService(settings)
+            service = AutoClipService(settings, cs2_detector=FakeProcessDetector())
             try:
                 port = await service.start()
                 base = f"http://127.0.0.1:{port}"
@@ -194,6 +200,10 @@ def test_authenticated_status_and_shutdown_control(tmp_path):
                     assert status["output_dir"] == str(settings.output.output_dir)
                     async with session.post(base + "/control/shutdown", json={"auth": {"token": "wrong"}}) as response:
                         assert response.status == 403
+                    async with session.post(base + "/control/shutdown?instance=previous",
+                                            json={"auth": {"token": "test-token"}}) as response:
+                        assert response.status == 409
+                    assert not service.shutdown_requested.is_set()
                     async with session.post(base + "/control/shutdown", json={"auth": {"token": "test-token"}}) as response:
                         assert response.status == 200
                         assert await response.json() == {"ok": True, "stopping": True}
@@ -213,18 +223,20 @@ def test_concurrent_posts_and_overlapping_rounds_archive_once_each(tmp_path):
             archived = asyncio.Queue()
 
             class ObservedClipper(Clipper):
-                async def process(self, replay, ctx, saved_at):
+                async def process(self, replay, ctx, saved_at, *, saved_at_wall=None):
                     target = await super().process(replay, ctx, saved_at)
                     archived.put_nowait(target)
                     return target
 
-            service = AutoClipService(settings, clipper=ObservedClipper(settings))
+            service = AutoClipService(settings, clipper=ObservedClipper(settings), cs2_detector=FakeProcessDetector())
             try:
                 url = f"http://127.0.0.1:{await service.start()}"
                 await obs.ready.wait()
                 async with ClientSession(timeout=ClientTimeout(total=3)) as session:
                     async with session.get(url + "/healthz") as health:
-                        assert health.status == 200 and await health.json() == {"ok": True}
+                        body = await health.json()
+                    assert health.status == 200 and body["ok"] and body["live"]
+                    assert all(body["workers"].values()) and "output_dir" not in body
                     url += "/gsi"
                     for invalid in (b"{", b'{"auth": {"token": "test-token"}, "map": NaN}'):
                         async with session.post(url, data=invalid) as bad:
@@ -268,7 +280,7 @@ def test_stop_handles_pending_gameover_tail_and_closes_http_and_websocket(tmp_pa
         obs.release_first.set()
         async with serve(obs.handler, "127.0.0.1", 0) as server:
             settings = config(tmp_path, server.sockets[0].getsockname()[1])
-            service = AutoClipService(settings)
+            service = AutoClipService(settings, cs2_detector=FakeProcessDetector())
             try:
                 url = f"http://127.0.0.1:{await service.start()}/gsi"
                 await obs.ready.wait()
@@ -305,7 +317,7 @@ def test_shutdown_flush_timeout_cancels_inflight_archival(tmp_path, caplog):
         canceled = asyncio.Event()
 
         class SlowClipper:
-            async def process(self, replay, ctx, saved_at):
+            async def process(self, replay, ctx, saved_at, *, saved_at_wall=None):
                 clipping.set()
                 try:
                     await asyncio.Future()
@@ -314,7 +326,7 @@ def test_shutdown_flush_timeout_cancels_inflight_archival(tmp_path, caplog):
 
         async with serve(obs.handler, "127.0.0.1", 0) as server:
             settings = config(tmp_path, server.sockets[0].getsockname()[1], tail=0)
-            service = AutoClipService(settings, clipper=SlowClipper())
+            service = AutoClipService(settings, clipper=SlowClipper(), cs2_detector=FakeProcessDetector())
             try:
                 url = f"http://127.0.0.1:{await service.start()}/gsi"
                 await obs.ready.wait()
@@ -333,20 +345,30 @@ def test_shutdown_flush_timeout_cancels_inflight_archival(tmp_path, caplog):
     assert "Shutdown flush timed out" in caplog.text
 
 
+def test_simulate_dry_run_never_connects_even_with_port_override(tmp_path, capsys, monkeypatch):
+    path = tmp_path / "offline.toml"
+    path.write_text("[rules]\nmin_round_kills=4")
+    monkeypatch.setattr(cli, "ClientSession", lambda **kwargs: pytest.fail("network access"))
+    assert main(["simulate", "--config", str(path), "--port", "45678"]) == 0
+    output = capsys.readouterr().out
+    assert "Dry run" in output and "live 4K/2HS" in output and "5K" not in output
+    assert list(tmp_path.iterdir()) == [path]
+
+
 def test_simulate_only_archives_live_4k(tmp_path, capsys):
     async def scenario():
         obs = FakeObs(tmp_path)
         obs.release_first.set()
         async with serve(obs.handler, "127.0.0.1", 0) as server:
             settings = config(tmp_path, server.sockets[0].getsockname()[1])
-            service = AutoClipService(settings)
+            service = AutoClipService(settings, cs2_detector=FakeProcessDetector())
             try:
                 port = await service.start()
                 await obs.ready.wait()
                 # Run through the actual CLI and use --port because the test binds an ephemeral port.
                 path = tmp_path / "simulate.toml"
                 cli.write_config(path, replace(settings, gsi=replace(settings.gsi, port=43120)))
-                assert await asyncio.to_thread(main, ["simulate", "--config", str(path), "--port", str(port)]) == 0
+                assert await asyncio.to_thread(main, ["simulate", "--e2e", "--config", str(path), "--port", str(port)]) == 0
                 await service.stop()
                 assert obs.requests["SaveReplayBuffer"] == 1
                 (target,) = settings.output.output_dir.glob("*.mkv")

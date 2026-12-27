@@ -1,7 +1,5 @@
 import asyncio
-import errno
 import json
-import os
 import sys
 import threading
 from dataclasses import replace
@@ -12,12 +10,14 @@ import pytest
 
 from autoclip import clipper
 from autoclip.clipper import Clipper, TrimWindow, compute_trim_window, resolve_media_tools
-from autoclip.config import AppConfig, OutputConfig
-from autoclip.state_machine import RoundContext
+from autoclip.config import AppConfig, ObsConfig, OutputConfig
+from autoclip.pending_store import PendingClip, PendingStore, ReplayIdentity
+from autoclip.replay_files import preserve
+from autoclip.state_machine import KillObservation, RoundContext
 
 
 SAVED_AT = 1000.0  # OBS save request on the same monotonic clock as GSI events.
-FILENAME = "20261212_035012_mirage_R02_5K_3HS_ACE_KNIFE_ZEUS"
+FILENAME = "20261212_035012_mirage_R02_5K_3HS_KNIFE_ZEUS"
 RAW = b"original recording"
 TRIM = b"x" * (64 * 1024 + 1)
 
@@ -26,7 +26,8 @@ TRIM = b"x" * (64 * 1024 + 1)
 def ctx():
     return RoundContext(
         map_name="de_mirage", map_mode="competitive", round_num=2,
-        own_kills=5, own_hs_kills=3, special_tags={"ZEUS", "ACE", "KNIFE"},
+        own_kills=5, own_hs_kills=3, special_tags={"ZEUS", "5K", "ACE", "KNIFE"},
+        rule_reasons=["knife"],
         round_started_at=895.0, kill_timestamps=[910.0, 915.0, 920.0, 925.0, 938.0],
         kill_weapons=["weapon_ak47", None, "weapon_ak47", "weapon_knife", "weapon_taser"],
     )
@@ -134,17 +135,17 @@ def test_untrimmed_output_collisions_and_metadata(job, ctx, monkeypatch):
     assert (first.name, second.name) == (FILENAME + "_1.MP4", FILENAME + "_2.MP4")
     assert first.read_bytes() == RAW
     assert second.read_bytes() == b"another recording"
-    assert not replay.exists() and not other.exists()
+    assert replay.read_bytes() == RAW and other.read_bytes() == b"another recording"
     records = [json.loads(line) for line in (first.parent / "highlights.jsonl").read_text(encoding="utf-8").splitlines()]
     assert [record["filename"] for record in records] == [first.name, second.name]
-    assert records[0] == {
-        "filename": first.name, "map_name": "de_mirage", "map_mode": "competitive", "round_num": 2,
-        "own_kills": 5, "own_hs_kills": 3, "kill_timestamps": ctx.kill_timestamps, "kill_weapons": ctx.kill_weapons,
-        "special_tags": ["ACE", "KNIFE", "ZEUS"], "saved_at": SAVED_AT,
-        "saved_at_iso": "2026-12-12 03:50:12", "trigger_reason": "round_end",
-        "rule_reasons": ["ace", "knife", "zeus"],
-        "trim_mode": "none", "trim_start_sec": None, "trim_end_sec": None,
-    }
+    record = records[0]
+    assert record["clip_id"] != records[1]["clip_id"]
+    assert record["special_tags"] == ["5K", "ACE", "KNIFE", "ZEUS"] and record["ace_inferred"]
+    assert record["rule_reasons"] == ["knife"] and record["scheduling_reason"] == "round_end"
+    assert record["capture_confidence"] == "unknown" and record["map_mode"] == "competitive"
+    assert datetime.fromisoformat(record["saved_at_iso"]).tzinfo is not None
+    assert "saved_at" not in record and "kill_timestamps" not in record
+    assert record["trim_mode"] == "none" and record["original_duration_sec"] is None
 
 
 def test_sanitize_windows_filename_and_disable_metadata(job, ctx):
@@ -152,39 +153,39 @@ def test_sanitize_windows_filename_and_disable_metadata(job, ctx):
     mkv = replay.rename(replay.with_suffix(".mkv"))
     worker = Clipper(AppConfig(output=replace(output, trim_mode="none", write_metadata_jsonl=False)))
     dest = asyncio.run(worker.process(mkv, replace(ctx, map_name='de_..\\bad/:map?*"<name>|. '), SAVED_AT))
-    assert dest.name == FILENAME.replace("mirage", "bad_map_name") + ".mkv"
+    assert dest.name == FILENAME.replace("mirage", "map_name") + ".mkv"
     assert set(output.output_dir.iterdir()) == {dest}
 
 
 @pytest.mark.parametrize("commit_succeeds", [True, False])
-def test_cross_volume_archival_only_deletes_after_atomic_publish(job, ctx, monkeypatch, commit_succeeds):
+def test_raw_copy_racing_publication_never_replaces_a_competing_file(job, ctx, monkeypatch, commit_succeeds):
     replay, output = job
-    replace_file = os.replace
+    move = clipper.move_new
     attempts = []
 
-    def fake_replace(source, dest):
+    def compete(source, dest):
         assert replay.read_bytes() == RAW
-        attempts.append(Path(source))
+        attempts.append(dest)
         assert not dest.exists()
-        if source == replay:
-            raise OSError(errno.EXDEV, "different volume")
-        assert source.name == ".tmp_" + dest.name
+        assert source.parent.name.startswith(".tmp_")
         assert source.read_bytes() == RAW
+        if len(attempts) == 1:
+            dest.write_bytes(b"competing file")
+            move(source, dest)
         if not commit_succeeds:
             raise PermissionError("publication denied")
-        replace_file(source, dest)
+        move(source, dest)
 
-    monkeypatch.setattr(clipper.os, "replace", fake_replace)
+    monkeypatch.setattr(clipper, "move_new", compete)
     worker = Clipper(AppConfig(output=replace(output, trim_mode="none")))
     if commit_succeeds:
         dest = asyncio.run(worker.process(replay, ctx, SAVED_AT))
-        assert dest.read_bytes() == RAW and not replay.exists()
+        assert dest.read_bytes() == RAW and dest.name == FILENAME + "_1.MP4"
     else:
         with pytest.raises(PermissionError, match="publication denied"):
             asyncio.run(worker.process(replay, ctx, SAVED_AT))
-        assert replay.read_bytes() == RAW
-        assert not list(output.output_dir.iterdir())
-    assert attempts == [replay, output.output_dir / (".tmp_" + FILENAME + ".MP4")]
+    assert replay.read_bytes() == RAW
+    assert len(attempts) == 2 and attempts[0].read_bytes() == b"competing file"
     assert not list(output.output_dir.glob(".tmp_*"))
 
 
@@ -203,6 +204,22 @@ def inject_tools(monkeypatch, spawn):
     monkeypatch.setattr(clipper.asyncio, "create_subprocess_exec", spawn)
 
 
+def video_info(duration="36.5", **fields):
+    video = dict(codec_type="video", codec_name="h264", width=1920, height=1080, nb_read_frames="60")
+    video.update(fields)
+    return json.dumps({"streams": [video], "format": {"duration": duration}}).encode()
+
+
+def managed_job(replay, ctx, output):
+    store = PendingStore(output.output_dir)
+    generation = store.new_id()
+    record = PendingClip(generation, replay, SAVED_AT, FrozenDateTime.now().isoformat(), ctx,
+                         ReplayIdentity.read(replay), generation, owned=True)
+    store.add(record)
+    preserve(record)
+    return record, store
+
+
 @pytest.mark.parametrize(("delete_raw", "suffix"), [(True, ".MP4"), (False, ".mkv")])
 def test_successful_stream_copy_is_published_and_raw_deletion_is_configurable(
     job, ctx, monkeypatch, delete_raw, suffix,
@@ -210,11 +227,16 @@ def test_successful_stream_copy_is_published_and_raw_deletion_is_configurable(
     replay, output = job
     if suffix != replay.suffix:
         replay = replay.rename(replay.with_suffix(suffix))
+    record, store = managed_job(replay, ctx, output)
+    replay = record.source
     commands = []
 
     async def spawn(*args, **kwargs):
         commands.append(args)
         if args[0] == "ffprobe":
+            if "-count_frames" in args:
+                assert Path(args[-1]).read_bytes() == TRIM and replay.read_bytes() == RAW
+                return CompletedProcess(video_info())
             assert "format=duration" in args
             assert args[-1] == str(replay)
             return CompletedProcess(b"180.0\n")
@@ -223,19 +245,94 @@ def test_successful_stream_copy_is_published_and_raw_deletion_is_configurable(
         assert args[args.index("-c") + 1] == "copy"
         assert ("+faststart" in args) == (suffix == ".MP4")
         temp = Path(args[-1])
-        assert temp.name == ".tmp_" + FILENAME + suffix
+        assert temp.parent.name.startswith(".tmp_") and temp.suffix == suffix
         temp.write_bytes(TRIM)
         return CompletedProcess(b"")
 
     inject_tools(monkeypatch, spawn)
-    worker = Clipper(AppConfig(output=replace(output, delete_raw_replay_after_trim=delete_raw)))
-    dest = asyncio.run(worker.process(replay, ctx, SAVED_AT))
-    assert [command[0] for command in commands] == ["ffprobe", "ffmpeg"]
+    worker = Clipper(AppConfig(output=replace(output, delete_raw_replay_after_trim=delete_raw),
+                               obs=ObsConfig(exclusive_replay_saves=True)))
+    dest = asyncio.run(worker.archive(record, store))
+    assert [command[0] for command in commands] == ["ffprobe", "ffmpeg", "ffprobe"]
     assert dest.read_bytes() == TRIM
     assert replay.exists() is not delete_raw
+    checkpoint, = store.load()
+    assert checkpoint.target == dest and checkpoint.target_identity == ReplayIdentity.read(dest)
     assert not list(dest.parent.glob(".tmp_*"))
     record = json.loads((dest.parent / "highlights.jsonl").read_text(encoding="utf-8"))
+    assert record["clip_id"] == checkpoint.record_id and record["capture_confidence"] == "exclusive"
+    assert record["kill_offsets_sec"] == [5, 10, 15, 20, 33]
+    assert record["original_duration_sec"] == 180 and not record["partial_recording"]
+    assert record["requested_duration_sec"] == record["achieved_duration_sec"] == 36.5
     assert (record["trim_mode"], record["trim_start_sec"], record["trim_end_sec"]) == ("kills_window", 85.0, 121.5)
+
+
+@pytest.mark.parametrize("probe", [
+    b'{"streams":[]}', video_info(codec_type="audio"), video_info(nb_read_frames="0"),
+    video_info(duration="NaN"), video_info(duration="3.0"), video_info(duration="180.0"),
+])
+def test_unverified_trim_preserves_managed_recording(job, ctx, monkeypatch, probe):
+    replay, output = job
+    record, store = managed_job(replay, ctx, output)
+
+    async def spawn(*args, **kwargs):
+        if args[0] == "ffprobe":
+            return CompletedProcess(probe if "-count_frames" in args else b"180")
+        Path(args[-1]).write_bytes(TRIM)
+        return CompletedProcess(b"")
+
+    inject_tools(monkeypatch, spawn)
+    worker = Clipper(AppConfig(output=output, obs=ObsConfig(exclusive_replay_saves=True)))
+    dest = asyncio.run(worker.archive(record, store))
+    assert dest.read_bytes() == record.source.read_bytes() == RAW
+    assert not list(dest.parent.glob(".tmp_*"))
+
+
+def test_valid_trim_without_ownership_keeps_source_and_checks_gate_before_each_tool(job, ctx, monkeypatch):
+    replay, output = job
+    calls = []
+
+    async def before_media():
+        calls.append("gate")
+
+    async def spawn(*args, **kwargs):
+        calls.append(args[0])
+        if args[0] == "ffprobe":
+            return CompletedProcess(video_info() if "-count_frames" in args else b"180")
+        Path(args[-1]).write_bytes(TRIM)
+        return CompletedProcess(b"")
+
+    inject_tools(monkeypatch, spawn)
+    dest = asyncio.run(Clipper(AppConfig(output=output), before_media=before_media).process(replay, ctx, SAVED_AT))
+    assert calls == ["gate", "ffprobe", "gate", "ffmpeg", "gate", "ffprobe"]
+    assert dest.read_bytes() == TRIM and replay.read_bytes() == RAW
+
+
+@pytest.mark.parametrize("changed", ["source", "target"])
+def test_cleanup_rechecks_both_identities_after_publication(job, ctx, monkeypatch, changed):
+    replay, output = job
+    record, store = managed_job(replay, ctx, output)
+
+    async def spawn(*args, **kwargs):
+        if args[0] == "ffprobe":
+            return CompletedProcess(video_info() if "-count_frames" in args else b"180")
+        Path(args[-1]).write_bytes(TRIM)
+        return CompletedProcess(b"")
+
+    def replace_after_publish(target, *args):
+        path = target if changed == "target" else record.source
+        path.write_bytes(b"replacement")
+
+    inject_tools(monkeypatch, spawn)
+    monkeypatch.setattr(clipper, "_append_metadata", replace_after_publish)
+    worker = Clipper(AppConfig(output=output, obs=ObsConfig(exclusive_replay_saves=True)))
+    if changed == "target":
+        with pytest.raises(ValueError, match="identity changed"):
+            asyncio.run(worker.archive(record, store))
+    else:
+        asyncio.run(worker.archive(record, store))
+    assert record.source.read_bytes() == (b"replacement" if changed == "source" else RAW)
+    assert record.target.read_bytes() == (b"replacement" if changed == "target" else TRIM)
 
 
 @pytest.mark.parametrize(("failure", "reason"), [
@@ -255,6 +352,8 @@ def test_bad_trim_archives_original_and_clears_temps(job, ctx, monkeypatch, capl
     async def spawn(*args, **kwargs):
         tools.append(args[0])
         if args[0] == "ffprobe":
+            if "-count_frames" in args:
+                return CompletedProcess(video_info())
             if failure == "spawn":
                 raise FileNotFoundError("executable no longer present")
             if failure == "probe":
@@ -270,20 +369,21 @@ def test_bad_trim_archives_original_and_clears_temps(job, ctx, monkeypatch, capl
     if failure == "missing":
         monkeypatch.setattr(clipper, "resolve_media_tools", lambda _: (None, "ffprobe"))
     if failure == "publish":
-        original_replace = os.replace
+        move = clipper.move_new
 
         def fail_for_trim(source, target):
             assert replay.read_bytes() == RAW
-            if source.name.startswith(".tmp_"):
+            if source.stem == "trim":
                 raise PermissionError("cannot publish trim")
-            original_replace(source, target)
+            move(source, target)
 
-        monkeypatch.setattr(clipper.os, "replace", fail_for_trim)
+        monkeypatch.setattr(clipper, "move_new", fail_for_trim)
     dest = asyncio.run(Clipper(AppConfig(output=output)).process(replay, ctx, SAVED_AT))
     assert dest.read_bytes() == RAW
-    assert not replay.exists()
+    assert replay.read_bytes() == RAW
     assert not list(dest.parent.glob(".tmp_*"))
     assert reason in caplog.text
+    assert reason in json.loads((dest.parent / "highlights.jsonl").read_text())["fallback_reason"]
     if failure not in {"error", "small", "publish"}:
         assert "ffmpeg" not in tools
 
@@ -429,8 +529,7 @@ def test_cancellation_during_cross_volume_copy_leaves_raw_and_removes_partial(jo
     copy_started, copy_release = threading.Event(), threading.Event()
 
     def replace_file(source, target):
-        assert source == replay, "cancelled copy must not be published"
-        raise OSError(errno.EXDEV, "different volume")
+        pytest.fail("cancelled copy must not be published")
 
     def copy_file(source, temp):
         temp.write_bytes(b"partial copy")
@@ -439,7 +538,7 @@ def test_cancellation_during_cross_volume_copy_leaves_raw_and_removes_partial(jo
             raise TimeoutError("event loop blocked by copying")
         temp.write_bytes(source.read_bytes())
 
-    monkeypatch.setattr(clipper.os, "replace", replace_file)
+    monkeypatch.setattr(clipper, "move_new", replace_file)
     monkeypatch.setattr(clipper.shutil, "copyfile", copy_file)
 
     async def run():
@@ -456,3 +555,61 @@ def test_cancellation_during_cross_volume_copy_leaves_raw_and_removes_partial(jo
     asyncio.run(run())
     assert replay.read_bytes() == RAW
     assert not list(output.output_dir.iterdir())
+
+
+@pytest.mark.parametrize("kills,tags,death,expected", [
+    ([90., 92.], set(), None, (45., 55.5)),
+    ([50., 92.], set(), None, (5., 55.5)),
+    ([90.], {"KNIFE"}, None, (43., 53.5)),
+    ([90.], {"ZEUS"}, None, (43., 53.5)),
+    ([60., 62.], set(), 67., (15., 28.5)),
+])
+def test_smart_preserves_personal_action_and_cuts_spectator_time(kills, tags, death, expected):
+    ctx = RoundContext(kill_timestamps=kills, special_tags=tags, death_at=death, round_ended_at=98.)
+    assert compute_trim_window(60, ctx, 100, "smart") == TrimWindow(*expected, "smart")
+
+
+@pytest.mark.parametrize("hs,outcome", [(1, "loss"), (0, "win")])
+def test_smart_includes_nearby_round_confirmation(hs, outcome):
+    obs = KillObservation(90, 91, 1, hs, None, "unknown", "observed")
+    ctx = RoundContext(observations=[obs], kill_timestamps=[91], round_outcome=outcome, round_ended_at=94)
+    assert compute_trim_window(60, ctx, 100, "smart") == TrimWindow(46, 56.5, "smart")
+
+
+def test_smart_uncertain_timing_needs_observed_start_and_preserves_partial_coverage():
+    ctx = RoundContext(timing_uncertain=True, round_started_at=60)
+    assert compute_trim_window(60, ctx, 100, "smart") == TrimWindow(19, 60, "full_round")
+    assert compute_trim_window(60, replace(ctx, round_started_at=None), 100, "smart") is None
+    for kills in ([42], [98], [35, 70]):
+        partial = RoundContext(kill_timestamps=kills)
+        assert compute_trim_window(60, partial, 100, "smart") is None
+
+
+@pytest.mark.parametrize("kills,hs,tags,suffix", [
+    (4, 3, {"AWP"}, "_4K_3HS_AWP"),
+    (5, 5, {"ACE", "5K"}, "_5K_5HS"),
+    (2, 0, {"KNIFE"}, "_2K_KNIFE"),
+])
+def test_short_supported_filename_labels(kills, hs, tags, suffix):
+    ctx = RoundContext(map_name="de_mirage", round_num=14, own_kills=kills, own_hs_kills=hs, special_tags=tags)
+    assert clipper._file_stem(ctx, FrozenDateTime.now()) == "20261212_035012_mirage_R14" + suffix
+
+
+def test_smart_partial_records_unclamped_request_and_publishes_all_available_media(job, monkeypatch):
+    replay, output = job
+    obs = KillObservation(41, 42, 1, 1, None, "unknown", "observed")
+    ctx = RoundContext(own_kills=1, own_hs_kills=1, kill_timestamps=[42], observations=[obs])
+
+    async def spawn(*args, **kwargs):
+        assert args[0] == "ffprobe"
+        return CompletedProcess(b"60")
+
+    inject_tools(monkeypatch, spawn)
+    worker = Clipper(AppConfig(output=replace(output, trim_mode="smart")))
+    dest = asyncio.run(worker.process(replay, ctx, 100))
+    record = json.loads((dest.parent / "highlights.jsonl").read_text())
+    assert dest.read_bytes() == replay.read_bytes() == RAW
+    assert record["partial_recording"] and record["fallback_reason"]
+    assert record["requested_duration_sec"] == 8.5 and record["achieved_duration_sec"] == 60
+    assert record["kill_offsets_sec"] == [2]
+    assert record["kill_observations"][0]["since_submit_sec"] == -58

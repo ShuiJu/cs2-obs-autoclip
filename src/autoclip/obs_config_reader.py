@@ -20,6 +20,11 @@ class ObsSettings:
     recording_path: Path | None = None
     profile: str | None = None
     replay_enabled: bool | None = None
+    memory_mb: int | None = None
+    auto_remux: bool | None = None
+    filename_format: str | None = None
+    overwrite: bool | None = None
+    profile_unresolved: bool = False
 
 
 def _read_ini(path: Path) -> configparser.ConfigParser | None:
@@ -36,6 +41,24 @@ def _read_websocket(root: Path) -> tuple[bool | None, int | None, str | None]:
     path = root / "plugin_config" / "obs-websocket" / "config.json"
     try:
         settings = json.loads(path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        # obs-websocket 5.0.1 stored settings in the OBS INI before the
+        # plugin-specific JSON format. Never override a present JSON file.
+        for ini_path in (root / "global.ini", root / "user.ini"):
+            ini = _read_ini(ini_path)
+            if ini is None:
+                continue
+            for section in ini.sections():
+                if section.lower().replace("-", "") != "obswebsocket":
+                    continue
+                legacy = {k.replace("_", ""): v for k, v in ini[section].items()}
+                enabled = configparser.ConfigParser.BOOLEAN_STATES.get(legacy.get("serverenabled", "").lower())
+                try:
+                    port = int(legacy.get("serverport", ""))
+                except ValueError:
+                    port = 0
+                return enabled, port if 1 <= port <= 65535 else None, legacy.get("serverpassword")
+        return None, None, None
     except (OSError, ValueError, RecursionError):
         return None, None, None
     if not isinstance(settings, dict):
@@ -56,7 +79,7 @@ def _find_profile(root: Path) -> tuple[str | None, configparser.ConfigParser | N
         parent = profiles.resolve()
         directories = sorted(profiles.iterdir(), key=lambda p: (p.name.casefold(), p.name))
     except (OSError, RuntimeError):
-        return None, None
+        directories = []
 
     @cache
     def read_profile(directory: Path) -> tuple[str, configparser.ConfigParser] | None:
@@ -74,13 +97,14 @@ def _find_profile(root: Path) -> tuple[str | None, configparser.ConfigParser | N
         selector = _read_ini(root / filename)
         if selector is None:
             continue
-        wanted_dir = selector.get("Basic", "ProfileDir", fallback="").casefold()
+        wanted_dir = selector.get("Basic", "ProfileDir", fallback="")
         label = selector.get("Basic", "Profile", fallback="")
         if wanted_dir:
             for directory in directories:
-                if directory.name.casefold() == wanted_dir and (profile := read_profile(directory)):
+                if directory.name.casefold() == wanted_dir.casefold() and (profile := read_profile(directory)):
                     name, ini = profile
                     return name or label or directory.name, ini
+            return label or wanted_dir, None
         if label:
             wanted_name = label.casefold()
             folder_match = None
@@ -89,10 +113,11 @@ def _find_profile(root: Path) -> tuple[str | None, configparser.ConfigParser | N
                     name, ini = profile
                     if wanted_name == name.casefold():
                         return name, ini
-                    if folder_match is None and wanted_name == directory.name.casefold():
-                        folder_match = (name or directory.name, ini)
+                    if not name and folder_match is None and wanted_name == directory.name.casefold():
+                        folder_match = (directory.name, ini)
             if folder_match is not None:
                 return folder_match
+            return label, None
 
     for directory in directories:
         if profile := read_profile(directory):
@@ -101,17 +126,14 @@ def _find_profile(root: Path) -> tuple[str | None, configparser.ConfigParser | N
     return None, None
 
 
-def _read_output(ini: configparser.ConfigParser | None) -> tuple[float | None, Path | None, bool | None]:
-    if ini is None:
-        return None, None, None
+def _output_section(ini: configparser.ConfigParser) -> str:
     mode = ini.get("Output", "Mode", fallback="").casefold()
-    if mode == "advanced":
-        section = "AdvOut"
-    elif mode == "simple" or ini.has_section("SimpleOutput"):
-        section = "SimpleOutput"
-    else:
-        section = "AdvOut"
+    if mode != "advanced" and (mode == "simple" or ini.has_section("SimpleOutput")):
+        return "SimpleOutput"
+    return "AdvOut"
 
+
+def _read_output(ini: configparser.ConfigParser, section: str) -> tuple[float | None, Path | None, bool | None]:
     if section == "SimpleOutput":
         path_key = "FilePath"
     elif ini.get("AdvOut", "RecType", fallback="").casefold() == "ffmpeg":
@@ -144,5 +166,21 @@ def read_obs_config(root: Path | None = None) -> ObsSettings:
         root = Path(appdata) / "obs-studio"
     enabled, port, password = _read_websocket(root)
     profile, ini = _find_profile(root)
-    seconds, path, replay_enabled = _read_output(ini)
-    return ObsSettings(enabled, port, password, seconds, path, profile, replay_enabled)
+    if ini is None:
+        return ObsSettings(enabled, port, password, profile=profile, profile_unresolved=bool(profile))
+    section = _output_section(ini)
+    seconds, path, replay_enabled = _read_output(ini, section)
+    try:
+        memory = ini.getint(section, "RecRBSize", fallback=None)
+    except ValueError:
+        memory = None
+
+    def flag(group: str, key: str) -> bool | None:
+        try:
+            return ini.getboolean(group, key, fallback=None)
+        except ValueError:
+            return None
+
+    return ObsSettings(enabled, port, password, seconds, path, profile, replay_enabled, memory,
+                       flag("Video", "AutoRemux"), ini.get("Output", "FilenameFormatting", fallback=None),
+                       flag("Output", "OverwriteIfExists"))

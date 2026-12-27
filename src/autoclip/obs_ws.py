@@ -6,8 +6,11 @@ import hashlib
 import json
 import logging
 import time
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import datetime
+from enum import StrEnum
 from itertools import count
 from pathlib import Path
 from typing import Any
@@ -23,12 +26,60 @@ logger = logging.getLogger(__name__)
 _REQUEST_TIMEOUT = 5.0
 _RECONNECT_DELAYS = (1, 2, 5, 10)
 _OUTPUT_RUNNING = 500
+_OUTPUT_NOT_RUNNING = 501
 _MAX_QUARANTINE_SEC = 20.0
 _RECONNECT_QUARANTINE_SEC = 3.0
 
 
 class ObsError(RuntimeError):
     """An OBS connection, request or replay capture failed."""
+
+
+class ObsConnectionError(ObsError):
+    """The WebSocket could not be opened."""
+
+
+class ObsIdentificationError(ObsError):
+    """OBS did not complete the v5 Hello/Identify exchange."""
+
+
+class ObsNotSubmitted(ObsError):
+    """Safe to wait for readiness and try again within the retention budget."""
+
+
+class ObsExpired(ObsError):
+    """The submission deadline passed before the save was sent."""
+
+
+class ObsState(StrEnum):
+    OFFLINE = "OFFLINE"
+    CONNECTING = "CONNECTING"
+    IDENTIFIED = "IDENTIFIED"
+    BUFFER_DISABLED = "BUFFER_DISABLED"
+    BUFFER_STARTING = "BUFFER_STARTING"
+    BUFFER_ACTIVE = "BUFFER_ACTIVE"
+    BUFFER_INTERRUPTED = "BUFFER_INTERRUPTED"
+    CAPTURE_PENDING = "CAPTURE_PENDING"
+
+
+@dataclass(slots=True)
+class SaveAttempt:
+    """One wire attempt. A send without a definitive rejection may have succeeded."""
+
+    earliest_at: float | None = None
+    expires_at: float = float("inf")
+    submitted_at: float | None = None
+    submitted_wall: datetime | None = None
+    acknowledged_at: float | None = None
+    event_at: float | None = None
+    rejected: bool = False
+    generation: str = field(default_factory=lambda: uuid.uuid4().hex)
+    owned: bool = False
+    conflicting_events: bool = False
+
+    @property
+    def uncertain(self) -> bool:
+        return self.submitted_at is not None and not self.rejected
 
 
 class _RequestError(ObsError):
@@ -45,6 +96,9 @@ class _Session:
     pending: dict[str, asyncio.Future[dict[str, Any] | str]] = field(default_factory=dict)
     reader: asyncio.Task[None] | None = None
     error: str | None = None
+    stopped: asyncio.Event = field(default_factory=asyncio.Event)
+    active: asyncio.Event = field(default_factory=asyncio.Event)
+    revision: int = 0
 
 
 @dataclass(slots=True)
@@ -52,7 +106,7 @@ class _Capture:
     session: _Session
     request_id: str
     path: asyncio.Future[Path | str]
-    created_at: float
+    attempt: SaveAttempt
 
 
 def _decode(raw: str | bytes) -> tuple[int, dict[str, Any]]:
@@ -90,16 +144,60 @@ class ObsClient:
         self._ids = count(1)
         self._capture: _Capture | None = None
         self._reconnect_quarantine_until: float | None = None
-        self._replay_buffer_active = False
+        self._state = ObsState.OFFLINE
+        self._ready = asyncio.Event()
+        self._start_lock = asyncio.Lock()
+        self._buffer_since: float | None = None
+        self._interrupted = False
+        # A broadcast cannot prove ownership. Even with explicit exclusive
+        # mode, seeing a foreign or abandoned save disarms cleanup.
+        self._exclusive = config.exclusive_replay_saves and config.host == "127.0.0.1"
+
+    @property
+    def exclusive_saves(self) -> bool:
+        return self._exclusive
+
+    @property
+    def state(self) -> ObsState:
+        if self._state is ObsState.BUFFER_ACTIVE and self._save_lock.locked() and self._capture is not None:
+            return ObsState.CAPTURE_PENDING
+        return self._state
+
+    async def wait_ready(self) -> None:
+        if not self.connected:
+            self._ready.clear()
+        await self._ready.wait()
 
     @property
     def connected(self) -> bool:
         session = self._session
-        return session is not None and session.socket.state is State.OPEN and session.error is None
+        return (self._state not in {ObsState.OFFLINE, ObsState.CONNECTING}
+                and session is not None and session.socket.state is State.OPEN and session.error is None)
 
     @property
     def replay_buffer_active(self) -> bool:
-        return self._replay_buffer_active
+        return self.connected and self._state is ObsState.BUFFER_ACTIVE
+
+    def _buffer_changed(self, session: _Session, active: bool, output_state: str = "") -> None:
+        session.revision += 1
+        if output_state.endswith("_STARTING"):
+            self._state = ObsState.BUFFER_STARTING
+            self._interrupted = True
+            session.active.clear()
+        elif active and not output_state.endswith("_STOPPING"):
+            if self._interrupted:
+                self._buffer_since = self._clock()
+                self._interrupted = False
+            self._state = ObsState.BUFFER_ACTIVE
+            session.active.set()
+            session.stopped.clear()
+        else:
+            self._state = (ObsState.BUFFER_DISABLED if self._state is ObsState.IDENTIFIED
+                           else ObsState.BUFFER_INTERRUPTED)
+            self._interrupted = True
+            session.active.clear()
+            if not output_state.endswith("_STOPPING"):
+                session.stopped.set()
 
     async def __aenter__(self) -> "ObsClient":
         await self.connect()
@@ -126,22 +224,28 @@ class ObsClient:
             if ":" in host and not host.startswith("["):
                 host = f"[{host}]"
             uri = f"ws://{host}:{self._config.port}"
+            self._state = ObsState.CONNECTING
             try:
                 socket = await ws_connect(uri, open_timeout=_REQUEST_TIMEOUT, close_timeout=1)
             except (OSError, WebSocketException, TimeoutError) as error:
-                raise ObsError(f"Could not connect to OBS at {uri}: {error}") from error
+                self._state = ObsState.OFFLINE
+                raise ObsConnectionError(f"Could not connect to OBS at {uri}: {error}") from error
             session = self._session = _Session(socket)
             try:
                 if self._closed.is_set():
                     raise ObsError("OBS client is closed")
-                async with asyncio.timeout(_REQUEST_TIMEOUT):
-                    await self._identify(socket)
-                session.reader = asyncio.create_task(self._receive(session), name="obs-ws-reader")
-                if self._config.auto_start_replay_buffer:
+                try:
                     async with asyncio.timeout(_REQUEST_TIMEOUT):
-                        if not await self._replay_active(session):
-                            await self._start_replay(session)
+                        await self._identify(socket)
+                except (ObsError, OSError, WebSocketException) as error:
+                    raise ObsIdentificationError(f"OBS WebSocket handshake failed: {error}") from error
+                self._state = ObsState.IDENTIFIED
+                session.reader = asyncio.create_task(self._receive(session), name="obs-ws-reader")
+                async with asyncio.timeout(_REQUEST_TIMEOUT):
+                    if not await self._replay_active(session) and self._config.auto_start_replay_buffer:
+                        await self._start_replay(session)
                 self._check_session(session)
+                self._ready.set()
             except BaseException as error:
                 await self._disconnect(session)
                 if isinstance(error, TimeoutError):
@@ -199,27 +303,45 @@ class ObsClient:
                         continue
                     status = data.get("requestStatus")
                     if (capture is not None and capture.request_id == request_id
-                            and data.get("requestType") == "SaveReplayBuffer"
-                            and isinstance(status, dict) and status.get("result") is False):
-                        # A definitive rejection can't produce a saved event, even
-                        # if the caller has already timed out awaiting this reply.
-                        self._capture = None
+                            and data.get("requestType") == "SaveReplayBuffer" and isinstance(status, dict)):
+                        if status.get("result") is False:
+                            capture.attempt.rejected = True
+                            self._capture = None
+                        elif status.get("result") is True:
+                            capture.attempt.acknowledged_at = self._clock()
                     future = session.pending.get(request_id)
                     if future is not None and not future.done():
                         future.set_result(data)
-                elif op == 5 and capture is not None and data.get("eventType") == "ReplayBufferSaved":
+                elif op == 5 and data.get("eventType") == "ReplayBufferStateChanged":
+                    event = data.get("eventData")
+                    if isinstance(event, dict) and type(event.get("outputActive")) is bool:
+                        self._buffer_changed(session, event["outputActive"], str(event.get("outputState", "")))
+                elif op == 5 and data.get("eventType") == "ReplayBufferSaved":
                     event = data.get("eventData")
                     path = event.get("savedReplayPath") if isinstance(event, dict) else None
-                    if isinstance(path, str) and path:
-                        self._capture = None
+                    if not isinstance(path, str) or not path:
+                        self._exclusive = False
+                        continue
+                    if capture is None or capture.attempt.submitted_at is None:
+                        self._exclusive = False
+                    elif capture.attempt.event_at is not None:
+                        capture.attempt.conflicting_events = True
+                        self._exclusive = False
+                    else:
+                        capture.attempt.event_at = self._clock()
                         if not capture.path.done():
                             capture.path.set_result(Path(path))
+                        else:
+                            self._capture = None  # drain a quarantined event
         except ObsError as problem:
             error = str(problem)
         except (OSError, WebSocketException) as problem:
             error = f"OBS WebSocket disconnected: {problem}"
         finally:
             session.error = error
+            self._ready.clear()
+            self._state = ObsState.OFFLINE
+            session.stopped.set()
             # Use results, not Future exceptions: cancellation or an early event
             # can mean the caller never awaits one of these futures.
             for future in session.pending.values():
@@ -241,18 +363,19 @@ class ObsClient:
         try:
             async with asyncio.timeout(timeout):
                 session = await self._connected_session()
+                revision = session.revision
                 response = await self._request(session, request_type, request_data)
                 if request_type == "GetReplayBufferStatus":
                     active = response.get("outputActive")
-                    if type(active) is bool:
-                        self._replay_buffer_active = active
+                    if type(active) is bool and revision == session.revision and not session.error:
+                        self._buffer_changed(session, active)
                 return response
         except TimeoutError as error:
             raise ObsError(f"Timed out waiting for OBS {request_type}") from error
 
     async def _request(self, session: _Session, request_type: str,
                        request_data: dict[str, Any] | None = None, *,
-                       request_id: str | None = None) -> dict[str, Any]:
+                       request_id: str | None = None, attempt: SaveAttempt | None = None) -> dict[str, Any]:
         self._check_session(session)
         request_id = request_id if request_id is not None else str(next(self._ids))
         data: dict[str, Any] = {"requestType": request_type, "requestId": request_id}
@@ -261,7 +384,14 @@ class ObsClient:
         future = asyncio.get_running_loop().create_future()
         session.pending[request_id] = future
         try:
-            await session.socket.send(json.dumps({"op": 6, "d": data}))
+            message = json.dumps({"op": 6, "d": data})
+            if attempt is not None:
+                now = self._clock()
+                if now >= attempt.expires_at:
+                    raise ObsExpired("Replay retention deadline passed before submission")
+                attempt.submitted_at = now
+                attempt.submitted_wall = datetime.now()
+            await session.socket.send(message)
             response = await future
         except (OSError, WebSocketException) as error:
             raise ObsError(f"OBS WebSocket request {request_type} failed: {error}") from error
@@ -282,70 +412,114 @@ class ObsClient:
         return response_data
 
     async def _replay_active(self, session: _Session) -> bool:
+        revision = session.revision
         status = await self._request(session, "GetReplayBufferStatus")
+        self._check_session(session)
         active = status.get("outputActive")
         if type(active) is not bool:
             raise ObsError("OBS GetReplayBufferStatus did not report outputActive")
-        self._replay_buffer_active = active
-        return active
+        if revision == session.revision:
+            self._buffer_changed(session, active)
+        return session.active.is_set()
 
     async def _start_replay(self, session: _Session) -> None:
-        try:
-            await self._request(session, "StartReplayBuffer")
-        except _RequestError as error:
-            if error.code != _OUTPUT_RUNNING:
-                raise
-            # OBS or another client started it since our inactive status check.
-            return
-        # OBS can acknowledge StartReplayBuffer before the output has started.
-        while not await self._replay_active(session):
-            await asyncio.sleep(0.1)
+        async with self._start_lock:
+            if session.active.is_set():
+                return
+            self._state = ObsState.BUFFER_STARTING
+            try:
+                await self._request(session, "StartReplayBuffer")
+            except _RequestError as error:
+                if error.code != _OUTPUT_RUNNING:
+                    self._state = ObsState.BUFFER_DISABLED
+                    raise
+            # STARTED can arrive before the reply. Older servers may omit it.
+            try:
+                async with asyncio.timeout(0.25):
+                    await session.active.wait()
+            except TimeoutError:
+                if not await self._replay_active(session):
+                    raise ObsError("Replay Buffer did not become active")
 
-    async def save_replay_buffer(self, timeout: float = 15.0) -> Path:
-        """Return the path from ReplayBufferSaved, with one capture in flight.
-
-        An abandoned save blocks its session until its event or rejection is
-        drained, at most 20 seconds from submission. A disconnect drops that
-        session's capture and gives broadcast events a short grace period.
-        OBS provides no way to disambiguate events that arrive after these limits.
-        """
+    async def save_replay_buffer(self, timeout: float = 15.0, *, attempt: SaveAttempt | None = None) -> Path:
+        """Serialize saves. Only a definitive rejection can disprove a wire submission."""
+        attempt = attempt or SaveAttempt()
         try:
             async with asyncio.timeout(timeout):
                 async with self._save_lock:
-                    session = await self._connected_session()
                     try:
-                        return await self._save_once(session)
-                    except _RequestError:
-                        if not self._config.auto_start_replay_buffer or await self._replay_active(session):
+                        session = await self._connected_session()
+                    except ObsError as error:
+                        raise ObsNotSubmitted(str(error)) from error
+                    try:
+                        return await self._save_once(session, attempt)
+                    except _RequestError as error:
+                        # The output may restart between this rejection and our
+                        # status query. A fresh active buffer has lost old footage.
+                        if error.code == _OUTPUT_NOT_RUNNING:
+                            self._interrupted = True
+                        try:
+                            active = await self._replay_active(session)
+                        except ObsError as status_error:
+                            if error.code == _OUTPUT_NOT_RUNNING:
+                                raise ObsError(f"{error}. Replay Buffer interrupted") from status_error
+                            if not self.connected:
+                                raise ObsNotSubmitted(str(error)) from status_error
                             raise
-                        await self._start_replay(session)
-                    return await self._save_once(session)
+                        if not active:
+                            if self._config.auto_start_replay_buffer:
+                                await self._start_replay(session)
+                            raise ObsError(f"{error}. Replay Buffer interrupted, highlight unavailable") from error
+                        if error.code == _OUTPUT_NOT_RUNNING:
+                            raise ObsError(f"{error}. Replay Buffer restarted, highlight unavailable") from error
+                        # A negative reply is definitive. A still-active output can
+                        # accept a later attempt without duplicating this request.
+                        raise ObsNotSubmitted(str(error)) from error
         except TimeoutError as error:
+            if attempt.submitted_at is None:
+                raise ObsNotSubmitted("Timed out before submitting OBS save") from error
             raise ObsError("Timed out saving the OBS replay (requires a reply and ReplayBufferSaved)") from error
 
-    async def _save_once(self, session: _Session) -> Path:
-        self._check_session(session)
+    async def _save_once(self, session: _Session, attempt: SaveAttempt) -> Path:
         if (deadline := self._reconnect_quarantine_until) is not None:
+            if deadline >= attempt.expires_at:
+                raise ObsExpired("No safe submission time after reconnect quarantine")
             if (remaining := deadline - self._clock()) > 0:
                 await asyncio.sleep(remaining)
-                self._check_session(session)
             self._reconnect_quarantine_until = None
-        now = self._clock()
+        if not self.connected:
+            raise ObsNotSubmitted("OBS WebSocket disconnected before submission")
+        if not self.replay_buffer_active:
+            if self._config.auto_start_replay_buffer:
+                await self._start_replay(session)
+            raise ObsError("Replay Buffer inactive, highlight unavailable")
+        if (self._buffer_since is not None and attempt.earliest_at is not None
+                and attempt.earliest_at < self._buffer_since):
+            raise ObsError("Replay Buffer restarted after the highlight")
         previous = self._capture
         if (previous is not None and previous.session is session
-                and now - previous.created_at < _MAX_QUARANTINE_SEC):
-            raise ObsError("OBS save quarantined: a previous save may still emit ReplayBufferSaved")
+                and previous.attempt.submitted_at is not None
+                and self._clock() - previous.attempt.submitted_at < _MAX_QUARANTINE_SEC):
+            raise ObsNotSubmitted("OBS save quarantined: a previous save may still emit ReplayBufferSaved")
         event = asyncio.get_running_loop().create_future()
-        capture = self._capture = _Capture(session, str(next(self._ids)), event, now)
+        capture = self._capture = _Capture(session, str(next(self._ids)), event, attempt)
         try:
-            # Register the event before sending SaveReplayBuffer. OBS may emit
-            # it before its request reply arrives; both are required.
-            await self._request(session, "SaveReplayBuffer", request_id=capture.request_id)
+            # Register before sending. OBS may emit the event before its reply.
+            await self._request(session, "SaveReplayBuffer", request_id=capture.request_id, attempt=attempt)
             path = await event
             if isinstance(path, str):
                 raise ObsError(path)
+            if attempt.conflicting_events:
+                raise ObsError("Multiple saved events during one request. Leaving recordings untouched")
+            attempt.owned = self._exclusive and attempt.acknowledged_at is not None
             return path
+        except BaseException:
+            if attempt.uncertain or attempt.event_at is not None:
+                self._exclusive = False
+            raise
         finally:
+            if self._capture is capture and (attempt.event_at is not None or attempt.submitted_at is None):
+                self._capture = None
             event.cancel()
 
     async def _disconnect(self, session: _Session) -> None:
@@ -353,7 +527,8 @@ class ObsClient:
         if session.reader is not None:
             await asyncio.shield(session.reader)
         self._session = None
-        self._replay_buffer_active = False
+        self._state = ObsState.OFFLINE
+        self._ready.clear()
 
     async def close(self) -> None:
         """Stop reconnecting and wait for the socket and its reader to close."""
@@ -366,7 +541,8 @@ class ObsClient:
                 await self._disconnect(self._session)
             self._capture = None
             self._reconnect_quarantine_until = None
-            self._replay_buffer_active = False
+            self._state = ObsState.OFFLINE
+            self._ready.clear()
 
     async def run(self) -> None:
         """Supervise one persistent connection until close() or cancellation."""
@@ -378,13 +554,21 @@ class ObsClient:
                     session = await self._connect()
                     failures = 0
                     if warned_offline:
-                        logger.info("Connected to OBS WebSocket; Replay Buffer ready")
+                        logger.info("Connected to OBS WebSocket (%s)", self.state)
                         warned_offline = False
                     assert session.reader is not None
+                    if self._config.auto_start_replay_buffer:
+                        while not session.error:
+                            await session.stopped.wait()
+                            if not session.error:
+                                async with asyncio.timeout(_REQUEST_TIMEOUT):
+                                    await self._start_replay(session)
                     await asyncio.shield(session.reader)
                     error = session.error
-                except ObsError as problem:
+                except (ObsError, TimeoutError) as problem:
                     error = problem
+                    if self._session is not None:
+                        await self._disconnect(self._session)
                 if self._closed.is_set():
                     break
                 delay = _RECONNECT_DELAYS[failures]

@@ -2,7 +2,6 @@
 
 import argparse
 import asyncio
-import hmac
 import logging
 from logging.handlers import RotatingFileHandler
 import os
@@ -15,10 +14,13 @@ from aiohttp import ClientError, ClientSession, ClientTimeout
 
 from .clipper import resolve_media_tools
 from .config import AppConfig, ConfigError, ensure_auth_token, generate_auth_token, load_config, local_settings, write_config
+from .daemon_control import DaemonControl
+from .diagnostics import diagnose, installation, probe_obs
+from .state_machine import RoundStateMachine
 from .obs_config_reader import read_obs_config
-from .obs_ws import ObsClient, ObsError
+from .obs_ws import ObsError
 from .service import AutoClipService
-from .steam_locator import find_cs2_cfg_dir, install_gsi, read_installed_token, uninstall_gsi
+from .steam_locator import find_cs2_cfg_dir, install_gsi, uninstall_gsi
 from .win32_tuning import tune_process
 
 
@@ -35,17 +37,25 @@ def _parser() -> argparse.ArgumentParser:
     status = commands.add_parser("status", help="check local setup and OBS availability")
     probe = commands.add_parser("probe-obs", help="verify the OBS WebSocket protocol and replay buffer")
     probe.add_argument("--trigger-save", action="store_true", help="save one real replay in OBS")
-    sim = commands.add_parser("simulate", help="send a warmup 5K and a live 4K to a running AutoClip service")
-    sim.add_argument("--port", type=int, help="override the configured GSI port (default: 43120)")
+    sim = commands.add_parser("simulate", help="evaluate a warmup 5K and live 4K offline")
+    sim.add_argument("--e2e", action="store_true", help="send to the live service and allow real OBS saves")
+    sim.add_argument("--port", type=int, help="override the GSI port for --e2e")
     run = commands.add_parser("run", help="start AutoClip daemon")
     run.add_argument("--log-file", type=Path, help="write rotating daemon logs to file")
+    run.add_argument("--if-needed", action="store_true", help="skip a verified running instance")
+    background = [commands.add_parser(name, help=description) for name, description in (
+        ("start-bg", "start the background daemon"),
+        ("stop-bg", "disable persistence and wait for daemon exit"),
+        ("install-service", "install and start the Windows scheduled task"),
+        ("uninstall-service", "stop the daemon and remove its Windows scheduled task"),
+    )]
     gui = commands.add_parser("gui", help="open the Windows dashboard")
     gui.add_argument("--setup", action="store_true", help="show local setup even with an existing config")
     default_config = Path("config.toml")
     if getattr(sys, "frozen", False):
         app_data = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
         default_config = app_data / "CS2-OBS-AutoClip" / "config.toml"
-    for subparser in (init, install, uninstall, status, probe, sim, run, gui):
+    for subparser in (init, install, uninstall, status, probe, sim, run, gui, *background):
         subparser.add_argument("--config", type=Path, default=default_config)
     return parser
 
@@ -95,96 +105,73 @@ def _report_tuning(config: AppConfig, *, apply: bool) -> None:
             print(line)
 
 
-async def _status(config: AppConfig) -> int:
+async def _status(config: AppConfig, config_path: Path) -> int:
     print(f"Python: {sys.version.split()[0]} ({sys.executable})")
     _report_tuning(config, apply=False)
-    cfg_dir = find_cs2_cfg_dir()
-    installed = read_installed_token(cfg_dir) if cfg_dir is not None else None
-    if cfg_dir is None:
-        print("CS2 GSI: Steam install not found; use install-gsi --cs2-cfg-dir.")
-    elif installed is None:
-        print(f"CS2 GSI: AutoClip config or token missing in {cfg_dir}; run install-gsi.")
-    else:
-        same = config.gsi.auth_token != "auto" and hmac.compare_digest(
-            installed.encode("utf-8"), config.gsi.auth_token.encode("utf-8"),
-        )
-        print(f"CS2 GSI: {cfg_dir}; token {'matches' if same else 'mismatch (rerun install-gsi)'}")
-    print(f"Clip output: {config.output.output_dir} ({config.output.trim_mode})")
-    if config.output.trim_mode == "none":
-        print("FFmpeg/FFprobe: not required in trim_mode = none.")
-    else:
-        ffmpeg, ffprobe = resolve_media_tools(config.output)
-        print(f"FFmpeg: {ffmpeg or 'not found'}; FFprobe: {ffprobe or 'not found'}")
-        if not (ffmpeg and ffprobe):
-            print("Clips will be archived untrimmed. Set ffmpeg_path and ffprobe_path to enable trimming.")
-    try:
-        async with ClientSession(timeout=ClientTimeout(total=1.5)) as session:
-            async with session.get(f"http://{config.gsi.host}:{config.gsi.port}/healthz") as resp:
-                daemon_up = resp.status == 200
-    except (ClientError, OSError, TimeoutError):
-        daemon_up = False
-    print(f"AutoClip daemon ({config.gsi.host}:{config.gsi.port}): {'running' if daemon_up else 'stopped'}")
-    settings = read_obs_config()
-    if settings.replay_buffer_seconds is not None:
-        print(f"OBS profile replay length: {settings.replay_buffer_seconds:g}s; AutoClip: {config.obs.replay_buffer_seconds:g}s")
-        if settings.replay_buffer_seconds != config.obs.replay_buffer_seconds:
-            print("Replay length mismatch; use the same setting in OBS and AutoClip (recommended: 180s).")
-    if settings.recording_path:
-        print(f"OBS recording path: {settings.recording_path}")
-    if settings.server_enabled is False:
-        print("OBS WebSocket: disabled in OBS Tools → WebSocket Server Settings.")
-        return 1
-    try:
-        return await _probe(config, trigger_save=False, auto_start=False)
-    except (ObsError, OSError, TimeoutError) as error:
-        print(f"OBS WebSocket: {error}. Open OBS, enable WebSocket, and check its port/password.")
-        return 1
+    report = await diagnose(config, config_path)
+    print(report.text())
+    return int(report.obs.connection != "available" or report.gsi != "correct"
+               or report.daemon not in {"running", "absent"}
+               or (config.obs.host != "127.0.0.1" and not config.obs.capture_only))
 
 
 async def _probe(config: AppConfig, *, trigger_save: bool, auto_start: bool) -> int:
-    obs_config = config.obs if auto_start else replace(config.obs, auto_start_replay_buffer=False)
-    async with ObsClient(obs_config) as client:
-        version = await client.request("GetVersion")
-        status = await client.request("GetReplayBufferStatus")
-        print(f"OBS {version.get('obsVersion', '?')}; WebSocket {version.get('obsWebSocketVersion', '?')}")
-        print("Replay Buffer: active" if status.get("outputActive") else
-              "Replay Buffer: inactive; enable it in OBS → Settings → Output, then start it.")
-        if trigger_save:
-            print(f"savedReplayPath: {await client.save_replay_buffer()}")
-    return 0
+    print(f"CS2 GSI: {installation(find_cs2_cfg_dir(), config.gsi)}")
+    report = await probe_obs(config, trigger_save=trigger_save, auto_start=auto_start)
+    print(f"OBS {report.connection} {report.version}")
+    print(f"Replay Buffer: {report.replay}")
+    if report.saved is not None:
+        print(f"savedReplayPath: {report.saved}")
+    return int(report.connection != "available")
 
 
-async def _simulate(config: AppConfig, port: int | None) -> None:
+def _simulation_packets():
+    # The last packet follows a view switch. The spectator's stats must not count.
+    for map_phase, phase, completed, player, kills, headshots in (
+        ("warmup", "live", 0, "self", 5, 2), ("warmup", "over", 0, "self", 5, 2),
+        ("live", "freezetime", 0, "self", 0, 0), ("live", "live", 0, "self", 0, 0),
+        ("live", "live", 0, "self", 1, 0), ("live", "live", 0, "self", 2, 1),
+        ("live", "live", 0, "self", 3, 1), ("live", "live", 0, "self", 4, 2),
+        ("live", "over", 1, "observer-target", 5, 5),
+    ):
+        yield {"provider": {"steamid": "self"},
+                "map": {"name": "de_mirage", "mode": "competitive", "phase": map_phase, "round": completed},
+                "round": {"phase": phase}, "player": {"steamid": player, "state": {
+                    "round_kills": kills, "round_killhs": headshots}}}
+
+
+async def _simulate(config: AppConfig, port: int | None, *, e2e: bool = False) -> None:
+    if not e2e:
+        machine = RoundStateMachine(config.rules, config.timing, config.obs, trim_mode=config.output.trim_mode)
+        print("Dry run only. No packets sent or replays saved.")
+        for body in _simulation_packets():
+            decision = machine.ingest(body)
+            if decision and machine.seal(decision):
+                ctx = decision.ctx
+                print(f"Would save {ctx.map_phase} {ctx.own_kills}K/{ctx.own_hs_kills}HS "
+                      f"({', '.join(ctx.rule_reasons)})")
+        return
     if config.gsi.auth_token == "auto":
         raise ConfigError("Generate a token with init-config or install-gsi before simulating")
     port = config.gsi.port if port is None else port
     if not 1 <= port <= 65535:
         raise ConfigError("Simulation port must be in 1..65535")
     url = f"http://{config.gsi.host}:{port}/gsi"
-    # The over packet follows a view switch; the new observed player's stats must not count.
     async with ClientSession(timeout=ClientTimeout(total=5)) as session:
-        for map_phase, phase, completed, player, kills, headshots in (
-            ("warmup", "live", 0, "self", 5, 2), ("warmup", "over", 0, "self", 5, 2),
-            ("live", "freezetime", 0, "self", 0, 0), ("live", "live", 0, "self", 0, 0),
-            ("live", "live", 0, "self", 1, 0), ("live", "live", 0, "self", 2, 1),
-            ("live", "live", 0, "self", 3, 1), ("live", "live", 0, "self", 4, 2),
-            ("live", "over", 1, "observer-target", 5, 5),
-        ):
-            body = {"auth": {"token": config.gsi.auth_token}, "provider": {"steamid": "self"},
-                    "map": {"name": "de_mirage", "mode": "competitive", "phase": map_phase, "round": completed},
-                    "round": {"phase": phase}, "player": {"steamid": player, "state": {
-                        "round_kills": kills, "round_killhs": headshots}}}
-            async with session.post(url, json=body) as response:
-                response.raise_for_status()
+        for body in _simulation_packets():
+            body["auth"] = {"token": config.gsi.auth_token}
+            async with session.post(url, json=body, allow_redirects=False) as response:
+                if response.status != 200:
+                    raise OSError(f"Simulation rejected (HTTP {response.status})")
     print("Sent a warmup 5K and a live 4K/2HS with a spectator transition. "
           "With default rules, expect only the 4K replay; check the AutoClip log and output directory.")
 
 
-async def _run(config: AppConfig) -> None:
+async def _run(config: AppConfig, config_path: Path | None = None) -> None:
     _report_tuning(config, apply=True)
-    if config.output.trim_mode != "none" and not all(resolve_media_tools(config.output)):
+    if not config.obs.capture_only and config.output.trim_mode != "none" and not all(resolve_media_tools(config.output)):
         logging.warning("FFmpeg or FFprobe not found: saving complete untrimmed replays")
-    service = AutoClipService(config)
+    service = AutoClipService(config, config_path=config_path)
     loop = asyncio.get_running_loop()
     stopped = asyncio.Event()
     # asyncio.run handles Ctrl+C; install SIGTERM handling separately on both loop types.
@@ -203,6 +190,8 @@ async def _run(config: AppConfig) -> None:
                       asyncio.create_task(service.shutdown_requested.wait()))
         try:
             await asyncio.wait(stop_tasks, return_when=asyncio.FIRST_COMPLETED)
+            if service.worker_failure:
+                raise OSError(f"Critical worker stopped: {service.worker_failure}")
         finally:
             for task in stop_tasks:
                 task.cancel()
@@ -250,10 +239,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "gui":
             from .gui import run_gui
-            first_run = not args.config.exists()
-            if first_run:
-                _init_config(argparse.Namespace(config=args.config, force=False, ffmpeg_dir=None))
-            return run_gui(args.config, show_setup=first_run or args.setup)
+            return run_gui(args.config, show_setup=args.setup)
         config = load_config(args.config)
         if args.command == "install-gsi":
             directory = args.cs2_cfg_dir or find_cs2_cfg_dir()
@@ -270,13 +256,28 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print("No unchanged matching AutoClip GSI file found; nothing removed.")
         elif args.command == "status":
-            return asyncio.run(_status(config))
+            return asyncio.run(_status(config, args.config))
         elif args.command == "probe-obs":
             return asyncio.run(_probe(config, trigger_save=args.trigger_save, auto_start=args.trigger_save))
         elif args.command == "simulate":
-            asyncio.run(_simulate(config, args.port))
+            asyncio.run(_simulate(config, args.port, e2e=args.e2e))
         elif args.command == "run":
-            asyncio.run(_run(config))
+            if args.if_needed:
+                control = DaemonControl(config, args.config)
+                current = control.inspect()
+                if current.online:
+                    print(f"AutoClip is already running on {config.gsi.host}:{config.gsi.port}")
+                    return 0
+                control.require_absent(current)
+            asyncio.run(_run(config, args.config))
+        else:
+            control = DaemonControl(config, args.config, manage_task=True)
+            if args.command in {"start-bg", "install-service"}:
+                control.start_service(install=args.command == "install-service")
+                print(f"AutoClip is running on {config.gsi.host}:{config.gsi.port}")
+            else:
+                control.stop_service(uninstall=args.command == "uninstall-service")
+                print("AutoClip stopped.")
     except KeyboardInterrupt:
         return 130
     except (ClientError, ObsError, ValueError, OSError) as error:
