@@ -394,8 +394,8 @@ def test_close_interrupts_supervisor_during_handshake():
     run(scenario)
 
 
-@pytest.mark.parametrize("exclusive,foreign", [(False, False), (True, False), (True, True)])
-def test_broadcast_is_owned_only_for_uncontested_exclusive_saves(exclusive, foreign):
+@pytest.mark.parametrize("foreign", [False, True])
+def test_broadcast_conflict_only_affects_current_request(foreign):
     async def scenario():
         async def script(ws):
             await handshake(ws)
@@ -404,21 +404,26 @@ def test_broadcast_is_owned_only_for_uncontested_exclusive_saves(exclusive, fore
                 await saved(ws, "other.mkv")
             await saved(ws, "capture.mkv")
             await respond(ws, request)
+            await respond(ws, await receive(ws, "GetVersion"))
+            await saved(ws, "manual.mkv")
+            await respond(ws, await receive(ws, "GetVersion"))
             request = await receive(ws, "SaveReplayBuffer")
             await respond(ws, request)
             await saved(ws, "next.mkv")
 
-        async with mock_obs(script, exclusive_replay_saves=exclusive) as client, client:
+        async with mock_obs(script) as client, client:
             attempt = SaveAttempt()
             if foreign:
                 with pytest.raises(ObsError, match="Multiple"):
                     await client.save_replay_buffer(attempt=attempt)
             else:
                 assert await client.save_replay_buffer(attempt=attempt) == Path("capture.mkv")
-            assert attempt.owned == (exclusive and not foreign)
+            assert attempt.owned is not foreign
+            await client.request("GetVersion")
+            await client.request("GetVersion")
             following = SaveAttempt()
             assert await client.save_replay_buffer(attempt=following) == Path("next.mkv")
-            assert following.owned == (exclusive and not foreign)
+            assert following.owned
             assert following.generation != attempt.generation
 
     run(scenario)

@@ -30,7 +30,6 @@ class ObsConfig:
     replay_buffer_seconds: float = 180.0
     auto_start_replay_buffer: bool = True
     follow_local_settings: bool = False
-    exclusive_replay_saves: bool = False
     capture_only: bool = False
 
 
@@ -51,12 +50,10 @@ class RulesConfig:
 
 @dataclass(frozen=True)
 class TimingConfig:
-    trigger_on_round_end: bool = True
     post_round_tail_sec: float = 2.5
     exit_frag_tail_sec: float = 1.5
     pre_kill_lead_sec: float = 5.0
     post_kill_tail_sec: float = 3.5
-    trim_mode: str = ""  # Empty inherits the original [output] setting.
 
 
 @dataclass(frozen=True)
@@ -87,10 +84,6 @@ class AppConfig:
     output: OutputConfig = field(default_factory=OutputConfig)
     system: SystemConfig = field(default_factory=SystemConfig)
 
-    def __post_init__(self) -> None:
-        if self.timing.trim_mode and self.output.trim_mode != self.timing.trim_mode:
-            object.__setattr__(self, "output", replace(self.output, trim_mode=self.timing.trim_mode))
-
 
 class ConfigError(ValueError):
     """Invalid AutoClip settings."""
@@ -119,6 +112,14 @@ def _coerce(value: object, default: object, key: str) -> object:
 def _load(path: Path) -> AppConfig:
     with Path(path).open("rb") as file:
         raw = tomllib.load(file)
+    # v1.0 let a nonempty timing override take precedence over output.
+    if isinstance(raw.get("obs"), dict):
+        raw["obs"].pop("exclusive_replay_saves", None)
+    if isinstance(raw.get("timing"), dict):
+        raw["timing"].pop("trigger_on_round_end", None)
+        legacy_mode = raw["timing"].pop("trim_mode", "")
+        if legacy_mode and isinstance(raw.setdefault("output", {}), dict):
+            raw["output"]["trim_mode"] = legacy_mode
     defaults = AppConfig()
     sections = {item.name: getattr(defaults, item.name) for item in fields(defaults)}
     if unknown := raw.keys() - sections.keys():
@@ -147,8 +148,6 @@ def _load(path: Path) -> AppConfig:
     _validate_retention(config)
     if min(config.rules.min_round_kills, config.rules.wingman_min_round_kills) < 1:
         raise ConfigError("Round kill thresholds must be at least one")
-    if not config.timing.trigger_on_round_end:
-        raise ConfigError("timing.trigger_on_round_end must be true. Immediate mid-round triggering is unsupported")
     for key in ("headshot_streak_min", "perfect_headshot_min_kills", "awp_min_kills"):
         if (minimum := getattr(config.rules, key)) and not 2 <= minimum <= 128:
             raise ConfigError(f"rules.{key} must be zero (disabled) or 2..128")
@@ -237,6 +236,22 @@ def write_config(path: Path, config: AppConfig) -> None:
         os.replace(temporary, path)
     finally:
         Path(temporary).unlink(missing_ok=True)
+
+
+def save_preferences(path: Path, *, kills: int, wingman: int, mode: str, delete: bool, folder: str) -> AppConfig:
+    """Apply just the editable fields to the latest disk copy, never runtime secrets."""
+    disk = _load(path)
+    if min(kills, wingman) < 1 or mode not in {"none", "full_round", "kills_window", "smart"}:
+        raise ConfigError("请检查击杀门槛和剪辑方式。")
+    if not folder.strip():
+        raise ConfigError("请选择高光保存目录。")
+    destination = path.resolve().parent / Path(folder.strip()).expanduser()
+    if destination.exists() and not destination.is_dir():
+        raise ConfigError("保存路径必须是文件夹。")
+    rules = replace(disk.rules, min_round_kills=kills, wingman_min_round_kills=wingman)
+    output = replace(disk.output, trim_mode=mode, delete_raw_replay_after_trim=delete, output_dir=destination)
+    write_config(path, replace(disk, rules=rules, output=output))
+    return load_config(path)
 
 
 def generate_auth_token() -> str:

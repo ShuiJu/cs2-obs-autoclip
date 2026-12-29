@@ -11,15 +11,14 @@ from datetime import datetime
 from pathlib import Path
 from typing import Protocol
 
-from .clipper import Clipper, _disk, _finish, published
+from .clipper import Clipper, MediaBlocked, _disk, _finish, published
 from .config import AppConfig
 from .cs2_detector import Cs2ExitGate, ProcessDetector, ProcessState, default_process_detector
-from .daemon_control import PROTOCOL, config_identity
+from .daemon_control import PROTOCOL, config_identity, live_endpoint
 from .gsi_server import GsiServer
 from .instance_lock import InstanceLock
 from .obs_ws import ObsClient, ObsError, ObsExpired, ObsNotSubmitted, SaveAttempt
 from .pending_store import PendingClip, PendingStore, ReplayIdentity
-from .replay_files import preserve, release
 from .state_machine import CaptureState, RoundContext, RoundStateMachine, SaveDecision
 
 logger = logging.getLogger(__name__)
@@ -48,6 +47,8 @@ class AutoClipService:
         self._clock = clock
         self._instance_id = uuid.uuid4().hex
         self._config_id = config_identity(config, config_path)
+        self._config_path = config_path
+        self._binding = None
         self._capture_only = config.obs.capture_only
         self._last_capture_path: str | None = None
         if config.obs.host != "127.0.0.1" and not self._capture_only:
@@ -56,23 +57,21 @@ class AutoClipService:
         detector = cs2_detector if cs2_detector is not None else default_process_detector(config.system.cs2_process_name)
         self._cs2_gate = Cs2ExitGate(detector, interval=config.system.cs2_poll_interval_sec)
         self._clipper = clipper
-        self._exclusive = config.obs.exclusive_replay_saves and config.obs.host == "127.0.0.1"
-        self._archiver = Clipper(config, before_media=self._cs2_gate.wait_for_clip, allow_cleanup=self._can_manage)
+        self._archiver = Clipper(config, detector=detector)
         self._state = RoundStateMachine(config.rules, config.timing, config.obs, clock=clock,
                                         trim_mode=config.output.trim_mode)
         self._timers: dict[int, tuple[asyncio.TimerHandle, SaveDecision]] = {}
         self._saves: asyncio.Queue[SaveDecision] = asyncio.Queue(maxsize=_MAX_CAPTURES)
         self._replays: asyncio.Queue[PendingClip] = asyncio.Queue()
         self._pending: dict[str, PendingClip] = {}
-        self._pins: dict[str, int] = {}
         self._recovering: dict[str, tuple[PendingClip, SaveDecision | None]] = {}
         self._retry = asyncio.Event()
         self._active: SaveDecision | None = None
         self._clip_processing = False
         self._counts: Counter[CaptureState] = Counter()
         self._last_state = CaptureState.OBSERVING
-        self._unidentified: Path | None = None
-        self._archive_errors = 0
+        self._archive_errors: Counter[str] = Counter()
+        self._retries: dict[str, asyncio.TimerHandle] = {}
         self._tasks: dict[str, asyncio.Task] = {}
         self.worker_failure: str | None = None
         self._lifecycle = asyncio.Lock()
@@ -115,6 +114,10 @@ class AutoClipService:
                     self._defer_persistence(record)
                 self._watch("cs2", await self._cs2_gate.start())
                 port = await self.gsi.start()
+                if self._config_path is not None:
+                    self._binding = live_endpoint(self._config_id)
+                    if self._binding is not None:
+                        self._binding[:] = port.to_bytes(2, "little") + self.gsi.control_key
                 self._watch("obs", asyncio.create_task(self._obs.run(), name="autoclip-obs"))
                 self._watch("save", asyncio.create_task(self._save_worker(), name="autoclip-save"))
                 self._watch("clip", asyncio.create_task(self._clip_worker(), name="autoclip-clip"))
@@ -182,9 +185,11 @@ class AutoClipService:
                             self._counts[CaptureState.FAILED], self._counts[CaptureState.AMBIGUOUS],
                             len(self._pending) + len(self._recovering), self._unpersisted)
             finally:
-                for handle in self._pins.values():
-                    release(handle)
-                self._pins.clear()
+                for handle in self._retries.values():
+                    handle.cancel()
+                self._retries.clear()
+                if self._binding is not None:
+                    self._binding.close()
                 self._owner.close()
 
     @property
@@ -192,7 +197,7 @@ class AutoClipService:
         if self._recovering:
             record, _ = next(reversed(self._recovering.values()))
             return record.source
-        return self._unidentified
+        return None
 
     def _request_shutdown(self) -> None:
         self.shutdown_requested.set()
@@ -236,7 +241,7 @@ class AutoClipService:
             "scheduled_captures": scheduled,
             "capture_in_flight": in_flight,
             "last_unpersisted_replay": str(self._unpersisted) if self._unpersisted else None,
-            "archive_errors": self._archive_errors,
+            "archive_errors": len(self._archive_errors),
             "invalid_pending_jobs": invalid,
             "recovery_pending": len(self._recovering),
             "pending_clips": len(self._pending) + len(self._recovering) + scheduled + int(in_flight),
@@ -350,27 +355,10 @@ class AutoClipService:
             return
         record = PendingClip(attempt.generation, Path(path).absolute(), attempt.submitted_at,
                              attempt.submitted_wall.astimezone().isoformat(), decision.ctx, generation=attempt.generation,
-                             owned=attempt.owned and self._can_manage() and Path(path).is_absolute())
+                             owned=attempt.owned and Path(path).is_absolute())
         # A cancelled await cannot stop a disk thread. Finish the commit and
         # update bookkeeping before releasing instance ownership.
         await _finish(asyncio.create_task(self._persist(record, decision)))
-
-    def _can_manage(self) -> bool:
-        return self._exclusive and getattr(self._obs, "exclusive_saves", True)
-
-    def _protect(self, record: PendingClip) -> None:
-        if record.record_id in self._pins:
-            return
-        try:
-            if record.identity is None:  # Legacy queue has no historical fingerprint.
-                record.identity = ReplayIdentity.read(record.replay_path)
-                self._pending_store.add(record)
-            handle = preserve(record)
-            if handle is not None:
-                self._pins[record.record_id] = handle
-        except (OSError, ValueError):
-            # Keep the job. The clip worker will recheck before opening it.
-            logger.warning("Could not protect replay %s", record.replay_path, exc_info=True)
 
     def _restore(self) -> tuple[list[PendingClip], list[PendingClip]]:
         primary = {job.record_id: job for job in self._pending_store.load()}
@@ -383,44 +371,34 @@ class AutoClipService:
                 primary[record.record_id] = record
             else:
                 retry.append(record)
-        records = list(primary.values())
-        for record in records + retry:
-            if not published(record):
-                self._protect(record)
-        return records, retry
+        return list(primary.values()), retry
 
     def _commit_capture(self, record: PendingClip) -> bool:
         record.identity = ReplayIdentity.read(record.replay_path)
         if record.owned:
-            # An old file cannot belong to this request. Never stage a stale
-            # broadcast, a previous AutoClip generation, or a non-media path.
+            # OBS broadcasts have no request ID. Require a new local media file
+            # and recheck its identity at export and deletion. Leave it in place
+            # so OBS can finish auto-remuxing and users can manage their files.
             submitted = datetime.fromisoformat(record.saved_at_wall).timestamp()
-            record.owned = (self._can_manage() and record.identity.mtime_ns >= int(submitted * 1e9)
-                            and not record.replay_path.name.casefold().startswith("autoclip-")
+            record.owned = (record.identity.mtime_ns >= int(submitted * 1e9)
                             and record.replay_path.suffix.lower() in {".mkv", ".mp4", ".mov", ".flv", ".ts", ".m4v"})
-        if not record.owned:
-            self._protect(record)
         try:
             self._pending_store.add(record)
-            primary = True
+            return True
         except Exception:
             logger.exception("Cannot persist %s in output queue. Using recovery journal", record.replay_path)
-            primary = False
             try:
                 self._recovery_store.add(record)
             except Exception:
                 logger.exception("Both queues unavailable. Retaining %s and retrying", record.replay_path)
-                # Without a durable staging intent we cannot vacate the OBS
-                # filename. Keep this generation read-only until recovery.
-                if record.owned:
-                    record.owned = False
-                    self._protect(record)
-                return False
-        if record.owned:
-            self._protect(record)
-        return primary
+            return False
 
     def _promote(self, record: PendingClip) -> bool:
+        if record.identity is None:
+            try:
+                return self._commit_capture(record)
+            except (OSError, ValueError):
+                return False
         try:
             self._pending_store.add(record)
             self._recovery_store.remove(record.record_id)
@@ -462,9 +440,9 @@ class AutoClipService:
         try:
             primary = await asyncio.to_thread(self._commit_capture, record)
         except (OSError, ValueError):
-            self._unidentified = record.replay_path
-            logger.exception("Cannot identify OBS replay at %s", record.replay_path)
-            raise
+            logger.warning("Cannot identify OBS replay at %s yet, retrying", record.replay_path)
+            record.owned = False  # a later file could be an unrelated replacement
+            primary = False
         if not primary:
             self._defer_persistence(record, decision)
             self._last_state = decision.state = CaptureState.RETRY_PENDING
@@ -476,14 +454,13 @@ class AutoClipService:
     async def _clip_worker(self) -> None:
         while True:
             record = await self._replays.get()
+            self._retries.pop(record.record_id, None)
             try:
                 await self._cs2_gate.wait_for_clip()
                 self._clip_processing = True
                 if record.target is not None and await _disk(published, record):
                     path = record.target
                 else:
-                    if record.owned:
-                        await _disk(preserve, record)
                     if self._clipper is None:
                         path = await self._archiver.archive(record, self._pending_store)
                     else:
@@ -493,14 +470,17 @@ class AutoClipService:
                             record.source, record.context, record.saved_at,
                             saved_at_wall=datetime.fromisoformat(record.saved_at_wall),
                         )
-                self._last_state = CaptureState.ARCHIVED
-                self._counts[CaptureState.ARCHIVED] += 1
                 logger.info("Saved %s", path)
                 await _finish(asyncio.create_task(self._remove_pending(record.record_id)))
+            except MediaBlocked:
+                # CS2 relaunched during export. Re-enter the normal exit gate.
+                self._replays.put_nowait(record)
             except Exception:
-                self._archive_errors += 1
-                logger.exception("Archival or pending cleanup failed for %s. Check recovery queue",
-                                 record.source)
+                key = record.record_id
+                self._archive_errors[key] += 1
+                delay = min(60, 2 ** min(6, self._archive_errors[key] - 1))
+                logger.exception("Archival failed for %s. Retrying in %ds", record.source, delay)
+                self._retries[key] = asyncio.get_running_loop().call_later(delay, self._replays.put_nowait, record)
             finally:
                 self._clip_processing = False
                 self._replays.task_done()
@@ -508,4 +488,6 @@ class AutoClipService:
     async def _remove_pending(self, record_id: str) -> None:
         await asyncio.to_thread(self._pending_store.remove, record_id)
         self._pending.pop(record_id)
-        release(self._pins.pop(record_id, None))
+        self._archive_errors.pop(record_id, None)
+        self._last_state = CaptureState.ARCHIVED
+        self._counts[CaptureState.ARCHIVED] += 1

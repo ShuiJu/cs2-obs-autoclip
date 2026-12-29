@@ -350,7 +350,7 @@ def test_journal_survives_restart_and_published_job_is_not_duplicated(tmp_path, 
     asyncio.run(asyncio.wait_for(scenario(), 5))
 
 
-def test_shared_replay_pinned_until_shutdown_and_changed_generation_rejected(tmp_path):
+def test_shared_replay_unlocked_and_changed_generation_rejected(tmp_path):
     async def scenario():
         config = make_config(tmp_path)
         obs = LocalObs(tmp_path / "fixed.mkv")
@@ -359,9 +359,7 @@ def test_shared_replay_pinned_until_shutdown_and_changed_generation_rejected(tmp
         try:
             service._saves.put_nowait(SaveDecision(make_context(), 0, "test"))
             await service._saves.join()
-            if os.name == "nt":
-                with pytest.raises(PermissionError):
-                    obs.path.write_bytes(b"replacement")
+            obs.path.write_bytes(b"replacement")
         finally:
             await service.stop()
         obs.path.write_bytes(b"replacement")
@@ -380,8 +378,8 @@ def test_shared_replay_pinned_until_shutdown_and_changed_generation_rejected(tmp
     asyncio.run(asyncio.wait_for(scenario(), 4))
 
 
-def test_exclusive_fixed_template_stages_each_generation_before_next_save(tmp_path):
-    class ExclusiveObs(LocalObs):
+def test_default_local_save_leaves_obs_path_available_for_remux(tmp_path):
+    class LocalSave(LocalObs):
         async def save_replay_buffer(self, *, attempt):
             attempt.submitted_wall = datetime.now()
             attempt.submitted_at = asyncio.get_running_loop().time()
@@ -394,18 +392,16 @@ def test_exclusive_fixed_template_stages_each_generation_before_next_save(tmp_pa
             return self.path
 
     async def scenario():
-        config = replace(make_config(tmp_path), obs=ObsConfig(exclusive_replay_saves=True))
-        obs = ExclusiveObs(tmp_path / "fixed.mkv")
+        config = make_config(tmp_path)
+        obs = LocalSave(tmp_path / "fixed.mkv")
         service = AutoClipService(config, obs=obs, cs2_detector=ToggleDetector(True))
         await service.start()
         try:
-            for _ in range(2):
-                service._saves.put_nowait(SaveDecision(make_context(), 0, "test"))
+            service._saves.put_nowait(SaveDecision(make_context(), 0, "test"))
             await service._saves.join()
-            records = service._pending_store.load()
-            assert len(records) == 2 and all(r.owned for r in records)
-            assert {r.source.read_bytes() for r in records} == {b"\x01", b"\x02"}
-            assert not obs.path.exists()
+            record, = service._pending_store.load()
+            assert record.owned and record.source == obs.path
+            obs.path.rename(obs.path.with_suffix(".mp4"))
         finally:
             await service.stop()
 
@@ -485,9 +481,13 @@ def test_persistence_failures_are_visible_and_do_not_stop_either_worker(tmp_path
                     await service._saves.join()
                     await service._replays.join()
             status = service.status()
-            assert status["capture_counts"] == {"CAPTURED": 3, "PERSISTED": 3, "ARCHIVED": 3}
+            assert status["capture_counts"] == {"CAPTURED": 3, "PERSISTED": 3, "ARCHIVED": 2}
             assert status["archive_errors"] == 1 and all(status["workers"].values())
             assert [r.replay_path.name for r in store.load()] == ["second.mkv"]
+            while service.status()["degraded"]:
+                await asyncio.sleep(0.05)
+            assert service.status()["saved_clips_session"] == 3
+            assert service.status()["archive_errors"] == 0 and not store.load()
         finally:
             await service.stop()
 

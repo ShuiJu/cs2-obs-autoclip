@@ -80,6 +80,7 @@ def test_format_highlight_is_four_columns_and_cleans_workshop_map(tmp_path):
     assert columns == ("2026-12-12 19:03:07", "Aim Botz · 第 18 回合", "3 连杀（1 爆头）", "32.4 秒")
     assert not any(word in " ".join(columns) for word in ("Stats", "Reason", "Multi-kill"))
 
+    assert format_highlight(dict(record, achieved_duration_sec=36.21))[3] == "36.2 秒"
     record.pop("trim_start_sec")
     record.pop("trim_end_sec")
     assert format_highlight(record, tmp_path)[3] == "文件已移走"
@@ -243,9 +244,11 @@ def test_daemon_controller_start_stop_bypasses_powershell_and_waits_by_pid(tmp_p
     config = load_config(path)
     controller = DaemonController(config, path, queue.Queue())
     status = AutoClipService(config, config_path=path).status()
-    status.update(pid=42424, live=True, workers=dict.fromkeys(("obs", "clip", "save", "cs2", "recovery"), True))
+    status.update(pid=42424, live=True, workers={"new_worker": True})
+    path.write_text('[gsi]\nauth_token="fixture"\n[obs]\nport=4456')
     responses = [(0, {}), (200, status), (200, status), (200, {"stopping": True})]
     with (
+        patch("autoclip.daemon_control.task_state", return_value="enabled"),
         patch.object(controller, "_request", side_effect=responses) as req,
         patch.object(controller, "_spawn_daemon") as spawn,
         patch.object(controller, "_sync_scheduled_task", return_value=False) as sync_task,
@@ -253,6 +256,7 @@ def test_daemon_controller_start_stop_bypasses_powershell_and_waits_by_pid(tmp_p
     ):
         controller._start()
         assert controller.take_snapshot()["online"]
+        assert controller.config.obs.port == 4456
         controller._stop_daemon()
         assert controller.take_snapshot()["daemon"] == "absent"
     spawn.assert_called_once()
@@ -262,7 +266,7 @@ def test_daemon_controller_start_stop_bypasses_powershell_and_waits_by_pid(tmp_p
     assert req.call_args.args == (f"/control/shutdown?instance={status['instance_id']}", "POST")
 
 
-def test_apply_requires_stopped_service_and_unchanged_config(tmp_path):
+def test_setup_requires_stopped_service_and_install_reloads_config(tmp_path):
     path = tmp_path / "config.toml"
     path.write_text('[gsi]\nauth_token="fixture"')
     worker = DaemonController(load_config(path), path, queue.Queue())
@@ -270,9 +274,9 @@ def test_apply_requires_stopped_service_and_unchanged_config(tmp_path):
         with pytest.raises(OSError, match="running"):
             worker._dispatch(("apply", (None, None, False)))
     path.write_text("[gsi]\nport=40001")
-    with patch.object(worker, "inspect", return_value=Daemon("absent")):
-        with pytest.raises(ValueError, match="外部更改"):
-            worker._dispatch(("apply", (None, None, False)))
+    with patch("autoclip.gui.install_gsi") as install:
+        worker._install(tmp_path)
+        assert install.call_args.args[1].port == 40001
     assert load_config(path).gsi.port == 40001
 
 
@@ -283,21 +287,40 @@ def test_real_window_states_geometry_selection_and_cleanup(tmp_path, monkeypatch
     window = AutoClipWindow(config, tmp_path / "config.toml")
     try:
         assert window.root.title() == "CS2 高光自动回放"
+        assert not window.root.cget("menu")
+        assert window.service_button.instate(["disabled"])
         assert window.root.minsize() == (window.px(780), window.px(470))
         window.root.geometry(f"{window.px(780)}x{window.px(470)}")
         window.root.update_idletasks()
-        fixed_width = sum(window.table.column(name, "width") for name in ("time", "map_round", "duration"))
+        fixed_width = sum(window.table.column(name, "width") for name in ("time", "map_round", "duration", "action"))
         assert window.table.column("duration", "width") >= window.table.column("duration", "minwidth")
         assert fixed_width + window.table.column("reason", "width") <= window.table.winfo_width()
         window._snapshot({"online": False, "status": {}, "json_state": (1, 1), "rows": []})
         window.root.update_idletasks()
         assert window.empty_label.winfo_ismapped()
+        assert not window.alert.winfo_ismapped()
+        assert window.service_button.cget("text") == "启动服务"
+        with patch.object(window.worker, "start_daemon") as start:
+            window.service_button.invoke()
+            window.service_button.invoke()
+            assert window.service_button.instate(["disabled"])
+            assert window.service_button.cget("text") == "启动中…"
+            start.assert_called_once()
+        window.events.put(("done", "start"))
+        window.root.after_cancel(window._after)
+        window._drain()
         status = {"obs_connected": True, "replay_buffer_active": False, "last_gsi_age_sec": 16,
                   "current_map": "de_dust2", "current_mode": "competitive", "current_phase": "live",
-                  "map_phase": "warmup", "current_round": 18, "current_kills": 3}
+                  "map_phase": "warmup", "current_round": 18, "current_kills": 3,
+                  "gsi_packets": 124, "saved_clips_session": 4}
         window._snapshot({"online": True, "status": status})
         assert "缓存未开" in window.obs_value_var.get()
         assert "热身" in window.cs2_value_var.get()
+        assert window.service_sub_var.get() == "本次已保存 4 段"
+        assert window.service_button.cget("text") == "停止服务"
+        assert window.service_button.instate(["!disabled"])
+        window._snapshot({"online": True, "status": dict(status, degraded=True, archive_errors=1)})
+        assert window.alert.winfo_manager() == "grid" and "重试" in window.alert.cget("text")
         status.update(map_phase="live", replay_buffer_active=True)
         rows = [(name, format_highlight({"filename": name})) for name in ("a.mp4", "b.mp4")]
         with patch.object(Path, "stat", side_effect=AssertionError("disk access on Tk")):
@@ -307,9 +330,115 @@ def test_real_window_states_geometry_selection_and_cleanup(tmp_path, monkeypatch
             window.table.selection_set(window.table.get_children()[0])
             window._snapshot({"online": True, "status": status, "json_state": (3, 3), "rows": rows})
         assert window.row_file[window.table.selection()[0]] == "a.mp4"
-        for button in (window.start_button, window.stop_button, window.play_button, window.locate_button):
+        assert not window.alert.winfo_manager() and window.count_var.get() == "高光录像 · 2 段"
+        with patch.object(window.worker, "stop_daemon") as stop:
+            window.service_button.invoke()
+            assert window.service_button.cget("text") == "停止中…"
+            stop.assert_called_once()
+        window.events.put(("done", "stop"))
+        window.root.after_cancel(window._after)
+        window._drain()
+        window._snapshot({"online": False, "daemon": "timeout"})
+        assert window.service_button.instate(["disabled"]) and "超时" in window.alert.cget("text")
+        window.settings_button.invoke()
+        window.root.update_idletasks()
+        menu = window.settings_menu
+        assert menu.winfo_ismapped() and menu.winfo_x() + menu.winfo_width() <= window.root.winfo_width()
+        with patch.object(window, "_operation") as operation:
+            menu.winfo_children()[0].invoke()
+            operation.assert_called_once_with("preferences")
+            assert not menu.winfo_manager()
+        window._diagnostic_dialog("后台服务　运行中")
+        report = window.root.grab_current()
+        text = next(child for child in report.winfo_children() if isinstance(child, window.tk.Text))
+        text.tag_add("sel", "1.0", "1.4")
+        assert text.get("sel.first", "sel.last") == "后台服务"
+        assert any(child.cget("text") == "复制全部" for child in report.winfo_children()
+                   if isinstance(child, window.ttk.Button))
+        report.destroy()
+        window._preferences_dialog("missing")
+        preferences = window.root.grab_current()
+        children = preferences.winfo_children()
+        assert sum(isinstance(child, window.ttk.Spinbox) for child in children) == 2
+        assert sum(isinstance(child, window.ttk.Checkbutton) for child in children) == 2
+        combo = next(child for child in children if isinstance(child, window.ttk.Combobox))
+        popdown = window.root.tk.call("ttk::combobox::PopdownWindow", str(combo))
+        field = window.ttk.Style(window.root).lookup("TCombobox", "fieldbackground", ("readonly",))
+        assert field == "#202938"
+        assert str(window.root.tk.call(f"{popdown}.f.l", "cget", "-background")) == field
+        preferences.destroy()
+        for button in (window.service_button, window.settings_button, window.play_button, window.locate_button):
             assert button.winfo_exists()
         assert all(text not in window.root.winfo_toplevel().tk.call("wm", "title", window.root._w) for text in ("GSI", "Launch daemon", "/status"))
+    finally:
+        window.close()
+        window.root.update()
+
+
+def test_preferences_keep_secrets_on_disk_and_change_packaged_startup(tmp_path, monkeypatch):
+    path = tmp_path / "config.toml"
+    path.write_text('[gsi]\nauth_token="fixture"\n[obs]\npassword="disk"\n[rules]\nawp_min_kills=3')
+    monkeypatch.setenv("OBS_WEBSOCKET_PASSWORD", "runtime-only")
+    monkeypatch.setattr("sys.frozen", True, raising=False)
+    worker = DaemonController(load_config(path), path, queue.Queue())
+    with patch.object(worker, "set_autostart") as change:
+        worker._dispatch(("save-preferences", (dict(kills=4, wingman=1, mode="smart", delete=False,
+                                                    folder="new clips"), True)))
+        change.assert_called_once_with(True)
+    assert worker.manage_task and worker.config.rules.min_round_kills == 4
+    assert worker.config.rules.wingman_min_round_kills == 1 and worker.config.rules.awp_min_kills == 3
+    assert worker.config.output.output_dir == tmp_path / "new clips" and worker.config.output.trim_mode == "smart"
+    assert not worker.config.output.delete_raw_replay_after_trim
+    assert "runtime-only" not in path.read_text() and "disk" in path.read_text()
+
+
+def test_compact_action_requires_existing_eligible_file(tmp_path):
+    path = tmp_path / "config.toml"
+    path.write_text('[output]\noutput_dir="."')
+    worker = DaemonController(load_config(path), path, queue.Queue())
+    records = [dict(filename=f"{i}.mp4", kill_offsets_sec=times, compacted=i == 2)
+               for i, times in enumerate(([3, 23], [4, 6], [2, 30], [3, 23]))]
+    for r in records[:3]:
+        (tmp_path / r["filename"]).write_bytes(b"clip")
+    (tmp_path / "highlights.jsonl").write_text("".join(json.dumps(r) + "\n" for r in records))
+    worker._emit_snapshot(Daemon("absent"))
+    assert [values[-1] for _, values in worker.take_snapshot()["rows"]] == ["精简垃圾时间", "", "", ""]
+    (tmp_path / "0.mp4").unlink()
+    worker._emit_snapshot(Daemon("absent"))
+    assert not worker.take_snapshot()["rows"][0][1][-1]
+
+
+@pytest.mark.skipif(os.name != "nt" and not os.environ.get("DISPLAY"), reason="Tk display unavailable")
+def test_compaction_buttons_follow_scrolling_and_isolate_playback(tmp_path, monkeypatch):
+    monkeypatch.setattr(DaemonController, "_poll", lambda self: None)
+    window = AutoClipWindow(AppConfig(), tmp_path / "config.toml")
+    try:
+        window.root.update()
+        table = window.table
+        rows = [(f"{i}.mp4", ("时间", "地图", "原因", "21 秒", "精简垃圾时间" if i in {0, 19} else ""))
+                for i in range(20)]
+        window._snapshot({"online": False, "rows": rows.copy()})
+        window.root.update_idletasks()
+        first, *_, last = table.get_children()
+        assert set(window._compact_buttons) == {first, last}
+        button = window._compact_buttons[first]
+        assert button.winfo_ismapped() and not window._compact_buttons[last].winfo_ismapped()
+        assert button.cget("text") == "精简垃圾时间" and str(button.cget("cursor")) == "hand2"
+        assert not table.set(first, "action")
+        x, y, width, height = table.bbox(first, "action")
+        assert button.winfo_x() + button.winfo_width() // 2 == x + width // 2
+        with patch.object(window.worker, "command") as command:
+            button.invoke()
+            assert window._double_click_row(SimpleNamespace(x=x + 5, y=y + height // 2)) == "break"
+            command.assert_called_once_with(("compact", "19.mp4"))
+        rows[-1] = ("19.mp4", (*rows[-1][1][:4], "精简中…"))
+        window._snapshot({"online": False, "rows": rows.copy()})
+        assert button.cget("text") == "精简中…" and button.instate(["disabled"])
+        table.yview_moveto(1)
+        window.root.update_idletasks()
+        assert not button.winfo_ismapped() and window._compact_buttons[last].winfo_ismapped()
+        window._snapshot({"online": False, "rows": rows[:-1]})
+        assert not button.winfo_exists() and window._compact_buttons[last].instate(["!disabled"])
     finally:
         window.close()
         window.root.update()

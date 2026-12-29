@@ -115,6 +115,7 @@ class Report:
     gsi: str
     daemon: str
     checks: dict[str, str]
+    summary: str
 
     def text(self) -> str:
         return "\n".join(f"{key}: {value}" for key, value in self.checks.items())
@@ -148,7 +149,7 @@ def recording_summary(config: AppConfig, settings: ObsSettings) -> str:
         return "remote capture only" if config.obs.capture_only else "remote path inaccessible, enable obs.capture_only"
     if config.obs.capture_only:
         return "local capture only"
-    ownership = "exclusive staging requested" if config.obs.exclusive_replay_saves else "shared, originals retained"
+    ownership = "verified local cleanup" if config.output.delete_raw_replay_after_trim else "originals retained"
     risk = "unknown"
     if settings.filename_format:
         risk = "possible" if "%" in settings.filename_format else "fixed name"
@@ -202,4 +203,40 @@ async def diagnose(config: AppConfig, config_path: Path) -> Report:
         checks["FFmpeg"], checks["FFprobe"] = versions
         if any(v in {"missing", "unavailable"} for v in versions):
             checks["Fallback"] = "preserve complete replay"
-    return Report(obs, gsi, daemon.state, checks)
+    service = {"running": "运行中", "absent": "已停止", "stopping": "正在停止", "timeout": "响应超时",
+               "inaccessible": "无法连接", "incompatible": "端口被其他程序占用", "mismatch": "请核对本机服务配置"}
+    connection = {"available": "已连接", "unreachable": "无法连接，请打开 OBS 并启用 WebSocket 服务器",
+                  "identification_failed": "连接验证失败，请核对 OBS 密码", "protocol_error": "连接异常，请检查 OBS 版本"}
+    buffer = {"active": "已开启", "starting": "正在启动", "interrupted": "已中断，请重新开启",
+              "disabled": "未开启，请在 OBS 中开启回放缓存", "offline": "未连接"}
+    startup = {"enabled": "已开启", "disabled": "已关闭", "missing": "未开启", "other": "已有其他安装的启动项"}
+    activity = {"current": "正在接收", "quiet": "暂时无更新", "stale": "较久未更新", "never": "尚未收到对局信息"}
+    lines = [
+        "连接状态",
+        f"后台服务　{service.get(daemon.state, '未知')}" + ("，部分任务异常" if data.get("degraded") else ""),
+        f"登录启动　{startup.get(checks['Startup task'], '无法读取')}",
+        f"OBS　{connection.get(obs.connection, '未知')}  {obs.version}",
+        f"回放缓存　{buffer.get(replay.split(',')[0], '无法读取')}（设置 {config.obs.replay_buffer_seconds:g} 秒）",
+        "游戏数据　" + ("已安装，" + activity[gsi_activity(data)] if gsi == "correct"
+                       else "请在「设置」中安装 CS2 GSI，然后重启游戏"),
+        "", "录像与存储",
+        f"高光目录　{config.output.output_dir}",
+        f"待处理 {data.get('pending_clips', '—')} 段　自动重试 {data.get('archive_errors', 0)} 段",
+    ]
+    if coverage:
+        lines.append(f"最近回放　{coverage:g} 秒" + ("，请检查缓存内存上限" if coverage < config.obs.replay_buffer_seconds else ""))
+    if settings.overwrite or (settings.filename_format and "%" not in settings.filename_format):
+        lines.append("请在 OBS 中使用含日期和时间的文件名，避免覆盖旧录像。")
+    if config.obs.capture_only:
+        lines.append("仅在 OBS 所在电脑上保存。")
+    elif "Media tools" in checks:
+        lines.append("已选择保留完整回放。")
+    else:
+        for name in ("FFmpeg", "FFprobe"):
+            result = checks[name]
+            state = ("未找到或无法使用" if result in {"missing", "unavailable"} else
+                     "已找到，退出 CS2 后可检查版本" if "deferred" in result else "可用")
+            lines.append(f"{name}　{state}")
+        if "Fallback" in checks:
+            lines.append("工具不可用时将保留完整回放。")
+    return Report(obs, gsi, daemon.state, checks, "\n".join(lines))

@@ -76,6 +76,7 @@ class SaveAttempt:
     generation: str = field(default_factory=lambda: uuid.uuid4().hex)
     owned: bool = False
     conflicting_events: bool = False
+    malformed_event: bool = False
 
     @property
     def uncertain(self) -> bool:
@@ -130,8 +131,7 @@ class ObsClient:
     """Use connect() or run() before sending requests; close() is terminal.
 
     ReplayBufferSaved has no request ID and is broadcast to other connections.
-    While this client handles captures, don't also trigger saves manually (e.g.
-    with OBS hotkeys or another client, including via the raw request method).
+    Attribute only one uncontested event per acknowledged local request.
     """
 
     def __init__(self, config: ObsConfig, *, clock: Callable[[], float] = time.monotonic) -> None:
@@ -149,13 +149,6 @@ class ObsClient:
         self._start_lock = asyncio.Lock()
         self._buffer_since: float | None = None
         self._interrupted = False
-        # A broadcast cannot prove ownership. Even with explicit exclusive
-        # mode, seeing a foreign or abandoned save disarms cleanup.
-        self._exclusive = config.exclusive_replay_saves and config.host == "127.0.0.1"
-
-    @property
-    def exclusive_saves(self) -> bool:
-        return self._exclusive
 
     @property
     def state(self) -> ObsState:
@@ -319,14 +312,12 @@ class ObsClient:
                 elif op == 5 and data.get("eventType") == "ReplayBufferSaved":
                     event = data.get("eventData")
                     path = event.get("savedReplayPath") if isinstance(event, dict) else None
-                    if not isinstance(path, str) or not path:
-                        self._exclusive = False
-                        continue
                     if capture is None or capture.attempt.submitted_at is None:
-                        self._exclusive = False
+                        continue  # An independent manual save says nothing about the next request.
+                    if not isinstance(path, str) or not path:
+                        capture.attempt.malformed_event = True
                     elif capture.attempt.event_at is not None:
                         capture.attempt.conflicting_events = True
-                        self._exclusive = False
                     else:
                         capture.attempt.event_at = self._clock()
                         if not capture.path.done():
@@ -511,12 +502,9 @@ class ObsClient:
                 raise ObsError(path)
             if attempt.conflicting_events:
                 raise ObsError("Multiple saved events during one request. Leaving recordings untouched")
-            attempt.owned = self._exclusive and attempt.acknowledged_at is not None
+            attempt.owned = (self._config.host == "127.0.0.1" and attempt.acknowledged_at is not None
+                             and not attempt.malformed_event)
             return path
-        except BaseException:
-            if attempt.uncertain or attempt.event_at is not None:
-                self._exclusive = False
-            raise
         finally:
             if self._capture is capture and (attempt.event_at is not None or attempt.submitted_at is None):
                 self._capture = None

@@ -13,9 +13,9 @@ class Clock:
         return self.now
 
 
-def machine(*, rules=None, timing=None, obs=None):
+def machine(*, rules=None, timing=None, obs=None, mode="kills_window"):
     clock = Clock()
-    return clock, RoundStateMachine(rules or RulesConfig(), timing or TimingConfig(), obs or ObsConfig(), clock)
+    return clock, RoundStateMachine(rules or RulesConfig(), timing or TimingConfig(), obs or ObsConfig(), clock, trim_mode=mode)
 
 
 def snapshot(phase, kills=0, hs=0, *, completed=0, name="de_mirage", mode="competitive", map_phase="live",
@@ -422,13 +422,17 @@ def test_switch_without_discharge_is_only_a_candidate(weapon):
 
 @pytest.mark.parametrize("counts", [[(0, 0), (0.2, 3)], [(0, 0), (0.2, 1), (0.3, 3)],
                                      [(0, 0), (10, 1), (10.2, 2)]])
-def test_batched_or_unbounded_intervals_cannot_make_fast_kills(counts):
+def test_fast_kills_use_interval_bounds_including_bursts(counts):
     clock, fsm = machine(rules=RulesConfig(min_round_kills=5, fast_double_kill_window_sec=1,
                                            fast_triple_kill_window_sec=2))
     for clock.now, count in counts:
         fsm.ingest(snapshot("live", count))
-    assert fsm.ingest(snapshot("over", count, completed=1)) is None
-    assert fsm.protection is None
+    result = fsm.ingest(snapshot("over", count, completed=1))
+    if count == 3:
+        assert result.ctx.rule_reasons == ["fast_double", "fast_triple"]
+        assert result.ctx.best_triple_sec == clock.now
+    else:
+        assert result is None and fsm.protection is None
 
 
 def test_adjacent_triple_and_headshot_streak_merge_without_changing_first_reasons():
@@ -514,7 +518,7 @@ def test_spectator_and_foreign_map_packets_cannot_change_local_round():
 
 
 def test_smart_batched_round_end_preserves_tail_without_inventing_an_event_time():
-    clock, fsm = machine(timing=TimingConfig(trim_mode="smart", post_round_tail_sec=1, post_kill_tail_sec=4))
+    clock, fsm = machine(mode="smart", timing=TimingConfig(post_round_tail_sec=1, post_kill_tail_sec=4))
     fsm.ingest(snapshot("live"))
     clock.now = 10
     result = fsm.ingest(snapshot("over", 3, 2, completed=1))
@@ -533,3 +537,25 @@ def test_late_non_headshot_revokes_only_perfect_round_reason(threshold, keep):
     updated = fsm.ingest(snapshot("over", 3, 2, completed=1))
     assert fsm.seal(updated) is keep
     assert updated.ctx.rule_reasons == (["multi_kill"] if keep else [])
+
+
+def test_short_burst_counts_collateral_and_multi_bullet_spray():
+    clock, fsm = machine(rules=RulesConfig(fast_double_kill_window_sec=0.5))
+    for clock.now, count, ammo in [(0, 0, 5), (0.25, 2, 4), (0.55, 3, 2)]:
+        data = snapshot("live", count, weapon="weapon_awp")
+        data["player"]["weapons"]["current"]["ammo_clip"] = ammo
+        fsm.ingest(data)
+    ctx = fsm.ingest(snapshot("over", 3, completed=1)).ctx
+    assert ctx.kill_timestamps == [0.25, 0.25, 0.55] and not ctx.timing_uncertain
+    assert ctx.observations[0].timing_confidence == "interval"
+    assert ctx.kill_weapons == ["weapon_awp"] * 3 and ctx.best_double_sec == 0.25
+
+
+def test_spent_zeus_disappearing_on_switch_is_not_a_knife_kill():
+    clock, fsm = machine()
+    before = snapshot("live", weapon="weapon_taser")
+    before["player"]["weapons"]["current"]["ammo_clip"] = 1
+    fsm.ingest(before)
+    clock.now = 0.1
+    ctx = fsm.ingest(snapshot("over", 1, completed=1, weapon="weapon_knife")).ctx
+    assert ctx.special_tags == {"ZEUS"}

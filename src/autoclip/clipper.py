@@ -12,13 +12,16 @@ import re
 import shutil
 import stat
 import tempfile
-from contextlib import suppress
+import time
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Awaitable, Callable, ParamSpec, TypeVar
+from typing import Callable, ParamSpec, TypeVar
 
 from .config import AppConfig, OutputConfig
+from .cs2_detector import ProcessDetector, ProcessState, default_process_detector
+from .instance_lock import InstanceLock
 from .pending_store import PendingClip, PendingStore, ReplayIdentity, _sync_directory
 from .replay_files import delete_verified, move_new, pinned
 from .state_machine import RoundContext, action_end, approach_lead
@@ -56,8 +59,6 @@ def _resolve_tool(configured: str, name: str) -> str | None:
 
 def resolve_media_tools(output: OutputConfig) -> tuple[str | None, str | None]:
     """Prefer configured tools, rediscover missing executables after a move."""
-    if output.trim_mode == "none":
-        return None, None
     return _resolve_tool(output.ffmpeg_path, "ffmpeg"), _resolve_tool(output.ffprobe_path, "ffprobe")
 
 
@@ -124,6 +125,7 @@ def compute_trim_window(
         and live_start <= saved_at
         and (kill_span is None or live_start <= kill_span[0])
     ):
+        media.partial |= offset(live_start) < 0
         start, end = offset(live_start) - 1.0, duration
         if smart and ctx.death_at is not None and ctx.observations:
             last_action = action_end(ctx, mode, post_kill_tail_sec, post_round_tail_sec)
@@ -145,7 +147,6 @@ def compute_trim_window(
         return None
 
     media.requested = TrimWindow(start, end, mode)
-    media.partial |= start < 0 or end > duration
     if (smart and media.partial) or (kill_span and (offset(kill_span[0]) < 0 or kill_span[1] > saved_at)):
         return None
     start, end = max(0.0, start), min(duration, end)
@@ -183,7 +184,20 @@ def _kill(process: asyncio.subprocess.Process) -> None:
         process.kill()
 
 
-async def _run_media(*args: str, timeout: float) -> tuple[int, bytes, bytes]:
+class MediaBlocked(RuntimeError):
+    """The caller should defer this operation until CS2 exits."""
+
+
+async def _require_exit(detector: ProcessDetector) -> None:
+    state = await asyncio.to_thread(detector.is_running)
+    if state is ProcessState.RUNNING or state is True:
+        raise MediaBlocked("CS2 正在运行，请退出游戏后再试。")
+    if state is not ProcessState.ABSENT and state is not False:
+        raise MediaBlocked("暂时无法确认 CS2 已退出，请稍后再试。")
+
+
+async def _run_media(*args: str, timeout: float, detector: ProcessDetector) -> tuple[int, bytes, bytes]:
+    await _require_exit(detector)
     spawn = asyncio.create_task(asyncio.create_subprocess_exec(
         *args, stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
@@ -202,17 +216,21 @@ async def _run_media(*args: str, timeout: float) -> tuple[int, bytes, bytes]:
 
     communicate = asyncio.create_task(process.communicate())
     try:
-        done, _ = await asyncio.wait({communicate}, timeout=timeout)
-    except asyncio.CancelledError:
+        deadline = asyncio.get_running_loop().time() + timeout
+        # Watch only a live media child. A game relaunch interrupts even a
+        # long encode and leaves the input untouched.
+        while not communicate.done():
+            left = deadline - asyncio.get_running_loop().time()
+            if left <= 0:
+                raise TimeoutError(f"{Path(args[0]).name} timed out after {timeout:g}s")
+            done, _ = await asyncio.wait({communicate}, timeout=min(0.25, left))
+            if not done:
+                await _require_exit(detector)
+    except BaseException:
         _kill(process)
         with suppress(OSError):
             await _settle(communicate)
         raise
-    if not done:
-        _kill(process)
-        with suppress(OSError):
-            await _finish(communicate)
-        raise TimeoutError(f"{Path(args[0]).name} timed out after {timeout:g}s")
     stdout, stderr = communicate.result()
     assert process.returncode is not None
     return process.returncode, stdout, stderr
@@ -220,7 +238,7 @@ async def _run_media(*args: str, timeout: float) -> tuple[int, bytes, bytes]:
 
 def _check_ready(replay: Path) -> None:
     if os.name == "nt":
-        # Refuse an outstanding writer while allowing our own read-only pin.
+        # Refuse outstanding writers. Release immediately after this check.
         handle = _winapi.CreateFile(
             str(replay), _winapi.GENERIC_READ,
             0x00000001, 0, _winapi.OPEN_EXISTING, 0, 0,  # FILE_SHARE_READ
@@ -291,11 +309,30 @@ def _publish(job: PendingClip, store: PendingStore | None, temp: Path,
             continue
         except OSError as error:
             if temp.stem == "trim" and temp.exists():
-                raise _UseRaw(str(error)) from error
+                raise MediaError(str(error)) from error
             raise
         identity.verify(target)
         _sync_directory(output_dir)
         return target
+
+
+@contextmanager
+def metadata_writer(index: Path):
+    """Serialize daemon appends and GUI rewrites only during commit."""
+    lock = InstanceLock(index, None)
+    deadline = time.monotonic() + 3
+    while True:
+        try:
+            lock.acquire()
+            break
+        except OSError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.05)
+    try:
+        yield
+    finally:
+        lock.close()
 
 
 def _append_metadata(target: Path, job: PendingClip, window: TrimWindow | None, media: _Media) -> None:
@@ -326,7 +363,7 @@ def _append_metadata(target: Path, job: PendingClip, window: TrimWindow | None, 
         "rule_reasons": ctx.rule_reasons,
         "rule_evidence": {reason: ("inferred" if reason in {"knife", "zeus", "awp_multi_kill", "post_death_kill"}
                                    else "observed") for reason in ctx.rule_reasons},
-        "capture_confidence": "exclusive" if job.owned else ("shared" if job.generation else "unknown"),
+        "capture_confidence": "local" if job.owned else ("shared" if job.generation else "unknown"),
         "map_name": ctx.map_name,
         "map_mode": ctx.map_mode,
         "round_num": ctx.round_num,
@@ -334,6 +371,7 @@ def _append_metadata(target: Path, job: PendingClip, window: TrimWindow | None, 
         "own_kills": ctx.own_kills,
         "own_hs_kills": ctx.own_hs_kills,
         "kill_offsets_sec": offsets,
+        "compacted": False,
         "kill_observations": evidence,
         "kill_weapons": ctx.kill_weapons,
         "special_tags": [tag for tag in _TAG_ORDER if tag in ctx.special_tags],
@@ -354,24 +392,23 @@ def _append_metadata(target: Path, job: PendingClip, window: TrimWindow | None, 
         "trim_end_sec": window.end if window else None,
     }
     try:
-        with target.with_name("highlights.jsonl").open("a", encoding="utf-8") as metadata:
+        index = target.with_name("highlights.jsonl")
+        with metadata_writer(index), index.open("a", encoding="utf-8") as metadata:
             metadata.write(json.dumps(record) + "\n")
     except OSError as exc:
         log.warning("Archived %s but could not append highlight metadata: %s", target, exc)
 
 
-class _UseRaw(Exception):
+class MediaError(Exception):
     """Trimming did not produce a safe, publishable highlight."""
 
 
 class Clipper:
     """One serialized worker; collision checks and publication share the lock."""
 
-    def __init__(self, config: AppConfig, *, before_media: Callable[[], Awaitable[None]] | None = None,
-                 allow_cleanup: Callable[[], bool] | None = None) -> None:
+    def __init__(self, config: AppConfig, *, detector: ProcessDetector | None = None) -> None:
         self.config = config
-        self._before_media = before_media
-        self._allow_cleanup = allow_cleanup
+        self.detector = detector or default_process_detector(config.system.cs2_process_name)
         self.last_duration: float | None = None
         self._lock = asyncio.Lock()
 
@@ -380,7 +417,7 @@ class Clipper:
         saved_at_wall: datetime | None = None,
     ) -> Path:
         now = saved_at_wall if saved_at_wall is not None else datetime.now()
-        # A caller with only a path has no evidence of exclusive ownership.
+        # A path alone is not sufficient evidence for cleanup.
         return await self.archive(PendingClip(PendingStore.new_id(), replay, saved_at, now.isoformat(), ctx))
 
     async def archive(self, job: PendingClip, store: PendingStore | None = None) -> Path:
@@ -417,9 +454,9 @@ class Clipper:
                         try:
                             window, identity = await self._trim(replay, temp, ctx, job.saved_at, media)
                         except OSError as error:
-                            raise _UseRaw(str(error)) from error
+                            raise MediaError(str(error)) from error
                         target = await _disk(_publish, job, store, temp, identity, stem)
-                    except _UseRaw as exc:
+                    except MediaError as exc:
                         media.fallback = str(exc)[:256]
                         window = None
                         log.warning("Archiving untrimmed replay %s: %s", replay, exc)
@@ -434,8 +471,7 @@ class Clipper:
                 if output.write_metadata_jsonl:
                     await _disk(_append_metadata, target, job, window, media)
                 if (window is not None and not media.partial and output.delete_raw_replay_after_trim
-                        and job.owned and job.generation == job.record_id and replay != job.replay_path
-                        and self.config.obs.exclusive_replay_saves and self.config.obs.host == "127.0.0.1"):
+                        and job.owned and job.generation == job.record_id and self.config.obs.host == "127.0.0.1"):
                     await _disk(self._cleanup, job, target, identity)
                 return target
             finally:
@@ -450,8 +486,7 @@ class Clipper:
         # pending. A cleanup failure alone does not invalidate a good archive.
         with pinned(target, identity):
             try:
-                if self._allow_cleanup is None or self._allow_cleanup():
-                    delete_verified(job.source, job.identity)
+                delete_verified(job.source, job.identity)
             except (OSError, ValueError) as error:
                 log.warning("Retaining raw replay %s: %s", job.source, error)
 
@@ -461,25 +496,10 @@ class Clipper:
         ffmpeg, ffprobe = await _disk(resolve_media_tools, output)
         if not ffmpeg or not ffprobe:
             missing = ", ".join(name for name, tool in (("ffmpeg", ffmpeg), ("ffprobe", ffprobe)) if not tool)
-            raise _UseRaw(f"missing media tools: {missing}")
+            raise MediaError(f"missing media tools: {missing}")
 
-        # Absolute paths also prevent a leading '-' in a relative name from
-        # being parsed as a tool option.
         source = os.path.abspath(replay)
-        if self._before_media is not None:
-            await self._before_media()
-        rc, stdout, stderr = await _run_media(
-            ffprobe, "-v", "error", "-show_entries", "format=duration", "-of",
-            "default=noprint_wrappers=1:nokey=1", source, timeout=15,
-        )
-        if rc or stderr.strip():
-            raise _UseRaw(f"ffprobe exited {rc}: {stderr.decode(errors='replace').strip()}")
-        try:
-            duration = float(stdout)
-        except ValueError as exc:
-            raise _UseRaw(f"ffprobe did not report a numeric format duration: {stdout!r}") from exc
-        if not math.isfinite(duration) or duration <= 0:
-            raise _UseRaw(f"ffprobe reported an invalid format duration: {duration}")
+        duration, tracks = await self.probe(ffprobe, replay)
         self.last_duration = duration
 
         window = compute_trim_window(
@@ -488,51 +508,79 @@ class Clipper:
             post_round_tail_sec=timing.post_round_tail_sec, _media=media,
         )
         if window is None:
-            raise _UseRaw(f"no safe {output.trim_mode} window for the {duration:g}s replay")
+            raise MediaError(f"no safe {output.trim_mode} window for the {duration:g}s replay")
         if window.mode != output.trim_mode:
             log.info("Using %s for %s: %s timing is unavailable", window.mode, replay, output.trim_mode)
 
         flags = ("-movflags", "+faststart") if temp.suffix.lower() == ".mp4" else ()
-        if self._before_media is not None:
-            await self._before_media()
-        rc, _, stderr = await _run_media(
+        # A mid-GOP input seek copies earlier video packets with negative PTS.
+        # Shift the entire mux together instead of relying on per-track edit
+        # lists / discard flags that players interpret differently.
+        rc, _, stderr = await self.run_media(
             ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-n",
             "-ss", f"{window.start:.6f}", "-to", f"{window.end:.6f}", "-i", source,
-            "-map", "0", "-c", "copy", *flags, os.path.abspath(temp), timeout=120,
+            "-map", "0", "-c", "copy", "-avoid_negative_ts", "make_zero", *flags, os.path.abspath(temp), timeout=120,
         )
         if rc or stderr.strip():
-            raise _UseRaw(f"ffmpeg exited {rc}: {stderr.decode(errors='replace').strip()}")
+            raise MediaError(f"ffmpeg exited {rc}: {stderr.decode(errors='replace').strip()}")
         info = await _disk(temp.stat)
         size = info.st_size
         if size <= _MIN_TRIM_BYTES:
-            raise _UseRaw(f"ffmpeg output is too small ({size} bytes)")
+            raise MediaError(f"ffmpeg output is too small ({size} bytes)")
         identity = await _disk(ReplayIdentity.read, temp)
-        media.achieved = await self._validate(ffprobe, temp, window.end - window.start)
+        media.achieved = await self.validate(ffprobe, temp, window.end - window.start, tracks, stream_copy=True)
         return window, identity
 
-    async def _validate(self, ffprobe: str, temp: Path, expected: float) -> float:
-        # V excludes attached artwork. Bound decoding to the first eight packets
-        # and use container/stream metadata for the full duration.
-        if self._before_media is not None:
-            await self._before_media()
-        rc, stdout, stderr = await _run_media(
-            ffprobe, "-v", "error", "-select_streams", "V:0", "-read_intervals", "%+#8",
-            "-count_frames", "-show_entries",
-            "stream=codec_name,codec_type,width,height,nb_read_frames,duration:format=duration",
-            "-of", "json", os.path.abspath(temp), timeout=15,
+    async def run_media(self, *args: str, timeout: float) -> tuple[int, bytes, bytes]:
+        return await _run_media(*args, timeout=timeout, detector=self.detector)
+
+    async def probe(self, ffprobe: str, path: Path) -> tuple[float, int]:
+        rc, stdout, stderr = await self.run_media(
+            ffprobe, "-v", "error", "-show_entries", "format=duration:stream=codec_type",
+            "-of", "json", os.path.abspath(path), timeout=15,
         )
         if rc or stderr.strip():
-            raise _UseRaw(f"ffprobe could not verify trim: {stderr.decode(errors='replace').strip()}")
+            raise MediaError(f"ffprobe exited {rc}: {stderr.decode(errors='replace').strip()}")
         try:
             data = json.loads(stdout)
-            video = data["streams"][0]
-            if (video["codec_type"] != "video" or video["codec_name"] in ("", "unknown", None)
-                    or min(int(video[key]) for key in ("width", "height", "nb_read_frames")) <= 0):
-                raise ValueError("missing video")
-            for duration in (data["format"]["duration"], video.get("duration", data["format"]["duration"])):
-                # Stream-copy may snap backwards to the previous keyframe.
-                if not expected - 0.5 <= float(duration) <= expected + 3.0:
-                    raise ValueError("implausible duration")
-            return float(data["format"]["duration"])
-        except (KeyError, IndexError, TypeError, ValueError, OverflowError) as error:
-            raise _UseRaw(f"Unverified video or duration: {error}") from error
+            duration = float(data["format"]["duration"])
+            kinds = [s["codec_type"] for s in data["streams"]]
+            if not math.isfinite(duration) or duration <= 0 or "video" not in kinds:
+                raise ValueError("invalid media")
+            return duration, kinds.count("audio")
+        except (KeyError, TypeError, ValueError, OverflowError) as error:
+            raise MediaError("ffprobe reported invalid format duration or streams") from error
+
+    async def validate(self, ffprobe: str, temp: Path, expected: float, tracks: int,
+                       *, stream_copy: bool = False) -> float:
+        # Decode the opening second, including every OBS audio track. Checking
+        # the container alone can accept a silent or undecodable export.
+        rc, stdout, stderr = await self.run_media(
+            ffprobe, "-v", "error", "-read_intervals", "%+1", "-count_frames", "-show_entries",
+            "stream=codec_name,codec_type,width,height,nb_read_frames,start_time,duration:format=duration",
+            "-of", "json", os.path.abspath(temp), timeout=30,
+        )
+        if rc or stderr.strip():
+            raise MediaError(f"ffprobe could not verify trim: {stderr.decode(errors='replace').strip()}")
+        try:
+            data = json.loads(stdout)
+            streams = data["streams"]
+            video = next(s for s in streams if s["codec_type"] == "video")
+            audio = [s for s in streams if s["codec_type"] == "audio"]
+            if min(int(video[key]) for key in ("width", "height")) <= 0 or len(audio) != tracks:
+                raise ValueError("missing video or audio")
+            achieved = float(data["format"]["duration"])
+            # OBS auto GOP is often 250 frames at 60 fps. Permit a keyframe
+            # lead on stream copy only, never on an exact filtered cut.
+            if not expected - 0.5 <= achieved <= expected + (6.0 if stream_copy else 0.5):
+                raise ValueError("implausible duration")
+            for stream in [video, *audio]:
+                if not stream["codec_name"] or stream["codec_name"] == "unknown" or int(stream["nb_read_frames"]) <= 0:
+                    raise ValueError("undecodable stream")
+                if "duration" in stream and not abs(float(stream["duration"]) - achieved) <= 0.5:
+                    raise ValueError("incomplete stream")
+                if tracks and not abs(float(stream["start_time"]) - float(video["start_time"])) <= 0.1:
+                    raise ValueError("video and audio start apart")
+            return achieved
+        except (KeyError, StopIteration, TypeError, ValueError, OverflowError) as error:
+            raise MediaError(f"Unverified video, audio or duration: {error}") from error

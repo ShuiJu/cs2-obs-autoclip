@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 import hashlib
 import http.client
 import json
+import mmap
 import os
 from pathlib import Path
 import subprocess
@@ -20,7 +21,7 @@ import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 
-from .config import AppConfig
+from .config import AppConfig, GsiConfig
 from .instance_lock import InstanceLock
 
 PROTOCOL = "cs2-obs-autoclip/1"
@@ -29,9 +30,9 @@ EXIT_TIMEOUT = 22.0
 
 
 def config_identity(config: AppConfig, path: Path | None) -> str:
-    # The config dataclasses exclude both sensitive fields from their repr.
+    # A running service owns its config path, even after a settings edit.
     location = os.path.normcase(str(path.resolve())) if path else ""
-    return hashlib.sha256(f"{location}\n{config!r}".encode()).hexdigest()
+    return hashlib.sha256(location.encode()).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -53,7 +54,6 @@ def classify(code: int, data: dict[str, Any], expected: str) -> Daemon:
             or type(data.get("stopping")) is not bool or (not data["live"] and not data["stopping"])
             or any(type(data.get(key)) is not bool for key in ("ready", "obs_connected", "replay_buffer_active"))
             or not isinstance(data.get("workers"), dict)
-            or not {"obs", "save", "clip", "cs2", "recovery"} <= data["workers"].keys()
             or not all(type(value) is bool for value in data["workers"].values())
             or not isinstance(data.get("instance_id"), str) or len(data["instance_id"]) != 32
             or any(ch not in "0123456789abcdef" for ch in data["instance_id"])
@@ -109,9 +109,17 @@ def _wait_pid_exit(pid: int, timeout: float = 3.0) -> bool:
     return False
 
 
+def live_endpoint(config_id: str) -> mmap.mmap | None:
+    """Session-local binding expires with the daemon. No credentials on disk."""
+    if os.name != "nt":
+        return None
+    return mmap.mmap(-1, 34, tagname=f"Local\\AutoClip-Control-{config_id}")
+
+
 class DaemonControl:
     def __init__(self, config: AppConfig, config_path: Path, *, manage_task: bool = False):
         self.config = config
+        self._endpoint = config.gsi
         self.config_path = config_path.absolute()
         self.manage_task = manage_task
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _LocalOnly())
@@ -119,14 +127,14 @@ class DaemonControl:
         self._last_pid: int | None = None
 
     def _url(self, suffix: str) -> str:
-        return f"http://{self.config.gsi.host}:{self.config.gsi.port}{suffix}"
+        return f"http://{self._endpoint.host}:{self._endpoint.port}{suffix}"
 
     def _request(self, suffix: str, method: str = "GET", *, timeout: float = 3.0) -> tuple[int, dict[str, Any]]:
         headers = {
-            "Authorization": f"Bearer {self.config.gsi.auth_token}",
+            "Authorization": f"Bearer {self._endpoint.auth_token}",
             "Connection": "close",
         }
-        body = b"" if method == "GET" else json.dumps({"auth": {"token": self.config.gsi.auth_token}}).encode()
+        body = b"" if method == "GET" else json.dumps({"auth": {"token": self._endpoint.auth_token}}).encode()
         if method != "GET":
             headers["Content-Type"] = "application/json"
         request = urllib.request.Request(self._url(suffix), data=body, headers=headers, method=method)
@@ -154,8 +162,18 @@ class DaemonControl:
             return (-1 if isinstance(cause, TimeoutError) else -2), {}
 
     def inspect(self) -> Daemon:
+        config_id = config_identity(self.config, self.config_path)
+        self._endpoint = self.config.gsi
         code, data = self._request("/status")
-        result = classify(code, data, config_identity(self.config, self.config_path))
+        result = classify(code, data, config_id)
+        if not result.status and (binding := live_endpoint(config_id)) is not None:
+            # The user may have changed even the GSI port or secret. Use the
+            # live session's control-only credential for this config path.
+            with binding:
+                port = int.from_bytes(binding[:2], "little")
+                if port:
+                    self._endpoint = GsiConfig(port=port, auth_token=binding[2:].hex())
+                    result = classify(*self._request("/status"), config_id)
         if result.status:
             self._last_pid = result.status["pid"]
         elif result.state == "absent" and self._last_pid:
@@ -176,11 +194,23 @@ class DaemonControl:
         lock.acquire()
         lock.close()
 
+    def set_autostart(self, enabled: bool) -> None:
+        """A logon preference should never start or stop the current daemon."""
+        state = task_state(self.config_path)
+        if state not in {"enabled", "disabled", "missing"}:
+            raise OSError("无法修改登录启动项，请检查任务计划程序中是否有其他安装的同名任务。")
+        if enabled:
+            _install_task(self.config_path, watchdog=False)
+        elif state != "missing":
+            _task("/delete", "/tn", TASK_NAME, "/f")
+        if task_state(self.config_path) != ("enabled" if enabled else "missing"):
+            raise OSError("Windows 未确认登录启动项的更改。")
+
     def _sync_scheduled_task(self, *, enabled: bool) -> bool:
         if not self.manage_task or sys.platform != "win32":
             return False
         state = task_state(self.config_path)
-        if state == "missing":
+        if state in {"missing", "other", "inaccessible"}:
             return False
         if state not in {"enabled", "disabled"}:
             raise OSError(f"Cannot change scheduled task ({state})")
@@ -237,7 +267,12 @@ class DaemonControl:
         current = self.inspect()
         if current.state not in {"running", "stopping", "absent"}:
             raise OSError(f"Refusing to stop an unverified service ({current.state})")
-        scheduled = self._sync_scheduled_task(enabled=False)
+        # A logon-only task cannot restart the daemon during this session.
+        # Keep the preference when stopping manually. The CLI watchdog must
+        # still be disabled to prevent its five-minute restart.
+        scheduled = False
+        if uninstall or not self.manage_task or task_state(self.config_path, watchdog_only=True) != "missing":
+            scheduled = self._sync_scheduled_task(enabled=False)
         if current.online:
             instance = current.status["instance_id"]
             code, reply = self._request(f"/control/shutdown?instance={instance}", "POST", timeout=3.0)
@@ -267,7 +302,7 @@ def _launch_spec(config_path: Path) -> tuple[Path, list[str], Path]:
     return pythonw if pythonw.is_file() else executable, ["-m", "autoclip", *args], Path(__file__).resolve().parents[1]
 
 
-def _install_task(config_path: Path) -> None:
+def _install_task(config_path: Path, *, watchdog: bool = True) -> None:
     state = task_state(config_path)
     if state not in {"missing", "enabled", "disabled"}:
         raise OSError(f"Cannot register scheduled task ({state})")
@@ -276,9 +311,10 @@ def _install_task(config_path: Path) -> None:
     task = ET.Element("Task", version="1.2", xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task")
     triggers = ET.SubElement(task, "Triggers")
     ET.SubElement(ET.SubElement(triggers, "LogonTrigger"), "UserId").text = sid
-    watchdog = ET.SubElement(triggers, "TimeTrigger")
-    ET.SubElement(ET.SubElement(watchdog, "Repetition"), "Interval").text = "PT5M"
-    ET.SubElement(watchdog, "StartBoundary").text = (datetime.now() + timedelta(minutes=5)).isoformat(timespec="seconds")
+    if watchdog:
+        timer = ET.SubElement(triggers, "TimeTrigger")
+        ET.SubElement(ET.SubElement(timer, "Repetition"), "Interval").text = "PT5M"
+        ET.SubElement(timer, "StartBoundary").text = (datetime.now() + timedelta(minutes=5)).isoformat(timespec="seconds")
     principal = ET.SubElement(ET.SubElement(task, "Principals"), "Principal", id="User")
     ET.SubElement(principal, "UserId").text = sid
     ET.SubElement(principal, "LogonType").text = "InteractiveToken"
@@ -323,7 +359,7 @@ def _task(*args: str, check: bool = True) -> subprocess.CompletedProcess:
     return result
 
 
-def task_state(config_path: Path) -> str:
+def task_state(config_path: Path, *, watchdog_only: bool = False) -> str:
     if sys.platform != "win32":
         return "unsupported"
     try:
@@ -336,6 +372,8 @@ def task_state(config_path: Path) -> str:
         data = result.stdout
         xml = data.decode("utf-16" if b"\0" in data[:20] else "mbcs")
         root = ET.fromstring(xml)
+        if watchdog_only and root.find("./{*}Triggers/{*}TimeTrigger") is None:
+            return "missing"
         actions = root.find("./{*}Actions")
         if actions is None or len(actions) != 1 or actions.find("{*}Exec") is None:
             return "other"

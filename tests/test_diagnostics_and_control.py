@@ -62,6 +62,8 @@ def test_diagnostics_cover_capture_health_storage_and_retention(tmp_path, monkey
                   "pending 4", "recovery 2", "fixed name", "automatic remux True", "enabled", "preserve complete"):
         assert value in text
     assert "private" not in text and "fixture" not in text
+    assert "回放缓存" in report.summary and "待处理 4 段" in report.summary
+    assert "workers" not in report.summary and "private" not in report.summary
     assert [diag.gsi_activity({"last_gsi_age_sec": age}) for age in (None, 16, 30, 60)] == [
         "never", "current", "quiet", "stale"]
     assert [diag.buffer_state({"obs_connected": True, "obs_state": state}) for state in (
@@ -138,7 +140,9 @@ def test_task_registration_ownership_and_single_launch(tmp_path, monkeypatch):
     def task(*args, **kwargs):
         nonlocal registered
         calls.append(args[0])
-        if args[0] == "/create":
+        if args[0] == "/delete":
+            registered = None
+        elif args[0] == "/create":
             registered = Path(args[args.index("/xml") + 1]).read_bytes()
         elif args[0] == "/query":
             if "/xml" in args and not registered:
@@ -157,6 +161,19 @@ def test_task_registration_ownership_and_single_launch(tmp_path, monkeypatch):
     with pytest.raises(OSError, match="did not become disabled"):
         app._sync_scheduled_task(enabled=False)
 
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    registered = None
+    app.set_autostart(True)
+    task_xml = ET.fromstring(registered)
+    assert task_xml.find("./{*}Triggers/{*}LogonTrigger") is not None
+    assert task_xml.find("./{*}Triggers/{*}TimeTrigger") is None
+    action = task_xml.find("./{*}Actions/{*}Exec")
+    assert action.findtext("{*}Command") == sys.executable
+    assert action.findtext("{*}Arguments").startswith("run --config ")
+    assert Path(action.findtext("{*}WorkingDirectory")) == path.parent
+    app.set_autostart(False)
+    assert registered is None
+
 
 @pytest.mark.skipif(sys.platform != "win32", reason="PowerShell launcher")
 def test_powershell_custom_port_toml_identity_and_real_exit(tmp_path):
@@ -173,6 +190,7 @@ def test_powershell_custom_port_toml_identity_and_real_exit(tmp_path):
     command = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(launcher)]
     try:
         assert app.start_service().online
+        path.write_text(path.read_text() + "[rules]\nmin_round_kills=4\n")
         result = subprocess.run([*command, "run", "--config", str(path)], cwd=tmp_path,
                                 timeout=15, capture_output=True)
         assert result.returncode == 0 and str(port).encode() in result.stdout
@@ -182,6 +200,11 @@ def test_powershell_custom_port_toml_identity_and_real_exit(tmp_path):
                                 timeout=15, capture_output=True)
         assert result.returncode == 1 and b"mismatch" in result.stderr
         assert app.inspect().online
+        changed = path.read_text().replace("local-fixture", "new-value").replace(f"port = {port}", "port = 1")
+        path.write_text(changed)
+        result = subprocess.run([*command, "stop-bg", "--config", str(path)], cwd=tmp_path,
+                                timeout=30, capture_output=True)
+        assert result.returncode == 0, result.stderr
     finally:
         app.stop_service()
         if app._daemon:

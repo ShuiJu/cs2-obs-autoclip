@@ -193,7 +193,7 @@ class RoundStateMachine:
         self._rules = rules
         self._timing = timing
         self._clock = clock
-        self._mode = timing.trim_mode or trim_mode
+        self._mode = trim_mode
         self._buffer = obs.replay_buffer_seconds
         self._ctx: RoundContext | None = None
         self._phase = ""
@@ -487,18 +487,21 @@ class RoundStateMachine:
             single = delta == 1 and since is not None and since < now
             timing = "observed" if single else ("interval" if since is not None else "unknown")
             weapon, confidence = None, "unknown"
-            if single:
+            # A short counter jump is a burst within one GSI sample. Keep the
+            # receipt time for each kill, but retain the interval as evidence.
+            burst = delta > 1 and since is not None and 0 < now - since <= 1.0
+            if single or burst:
                 weapon, confidence = self._kill_weapon(current)
                 if self._health == 0 and weapon is not None:
                     confidence = "candidate"
                 if confidence == "high" and weapon in {"weapon_hegrenade", "weapon_molotov", "weapon_incgrenade"}:
                     ctx.special_tags.add("UTILITY_USED")
                     confidence = "candidate"  # discharge is not attribution
-                ctx.kill_timestamps.append(now)
-                ctx.kill_weapons.append(weapon if confidence == "high" else None)
+                ctx.kill_timestamps.extend([now] * delta)
+                ctx.kill_weapons.extend([weapon if confidence == "high" else None] * delta)
                 if confidence == "high":
                     if weapon == "weapon_awp":
-                        ctx.awp_kills += 1
+                        ctx.awp_kills += delta
                         if ctx.awp_kills >= 2:
                             ctx.special_tags.add("AWP")
                     elif weapon == "weapon_taser":
@@ -510,11 +513,11 @@ class RoundStateMachine:
             if (ctx.death_at is not None and ctx.death_at < now and health == self._health == 0
                     and since is not None and since >= ctx.death_at):
                 ctx.post_death_kills += delta
-            self._hs_run = self._hs_run + 1 if single and hs_delta == 1 else 0
+            self._hs_run = self._hs_run + delta if (single or burst) and hs_delta == delta else 0
             ctx.best_headshot_streak = max(ctx.best_headshot_streak, self._hs_run)
             obs = KillObservation(since, now, delta, hs_delta, weapon, confidence, timing)
             ctx.observations.append(obs)
-            if single:
+            if single or burst:
                 self._update_spans(ctx, now)
             if kills == 5:
                 ctx.special_tags.add("5K")
@@ -532,16 +535,19 @@ class RoundStateMachine:
     def _update_spans(ctx: RoundContext, now: float) -> None:
         # Bound the *longest* possible interval. Receipt-to-receipt differences
         # alone would classify two delayed counter updates as a fast pair.
-        history = ctx.observations
-        if len(history) < 2 or history[-2].timing_confidence != "observed":
-            return
-        double = now - history[-2].since
-        if ctx.best_double_sec is None or double < ctx.best_double_sec:
-            ctx.best_double_sec = double
-        if len(history) >= 3 and history[-3].timing_confidence == "observed":
-            triple = now - history[-3].since
-            if ctx.best_triple_sec is None or triple < ctx.best_triple_sec:
-                ctx.best_triple_sec = triple
+        count = 0
+        for obs in reversed(ctx.observations):
+            if obs.since is None or (obs.timing_confidence != "observed"
+                                     and not 0 < obs.observed_at - obs.since <= 1.0):
+                break
+            span = now - obs.since
+            if count < 2 <= count + obs.kills and (ctx.best_double_sec is None or span < ctx.best_double_sec):
+                ctx.best_double_sec = span
+            count += obs.kills
+            if count >= 3:
+                if ctx.best_triple_sec is None or span < ctx.best_triple_sec:
+                    ctx.best_triple_sec = span
+                break
 
     @staticmethod
     def _weapon_snapshot(player: Mapping[str, object]) -> dict[str, tuple[bool, int | None, bool]]:
@@ -570,11 +576,15 @@ class RoundStateMachine:
             previous = self._previous_weapons.get(name)
             if previous is None or ammo is None or previous[1] is None or ammo >= previous[1]:
                 continue
-            if shot is not None or not previous[0] or previous[1] - ammo != 1:
+            if shot is not None or not (previous[0] or equipped):
                 return None, "unknown"
             shot = name
         if shot is not None:
             return shot, "high"
+        # A spent Zeus may disappear entirely on a quick switch.
+        taser = self._previous_weapons.get("weapon_taser")
+        if taser and taser[0] and taser[1] == 1 and "weapon_taser" not in current:
+            return "weapon_taser", "high"
         if active:
             previous = self._previous_weapons.get(active)
             if current[active][2] and previous and previous[0] and previous[2]:

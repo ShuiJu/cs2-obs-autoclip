@@ -266,7 +266,7 @@ def test_legacy_websocket_and_unresolvable_selected_profile(tmp_path):
     assert settings.memory_mb == 512 and settings.auto_remux and settings.overwrite
 
 
-def test_relative_paths_use_config_directory_and_unsupported_trigger_is_rejected(tmp_path, monkeypatch):
+def test_relative_paths_use_config_directory_and_legacy_options_migrate(tmp_path, monkeypatch):
     path = _put(tmp_path / "app/config.toml", '[output]\noutput_dir="../data/./sub/../clips"\n'
                 'ffmpeg_path="tools/../bin/ffmpeg.exe"\nffprobe_path="ffprobe"')
     monkeypatch.chdir(tmp_path.parent)
@@ -274,9 +274,14 @@ def test_relative_paths_use_config_directory_and_unsupported_trigger_is_rejected
     assert output.output_dir == tmp_path / "data/clips"
     assert output.ffmpeg_path == str(tmp_path / "app/bin/ffmpeg.exe")
     assert output.ffprobe_path == "ffprobe"
-    _put(path, "[timing]\ntrigger_on_round_end=false")
-    with pytest.raises(ValueError, match="trigger_on_round_end"):
-        load_config(path)
+    _put(path, '[obs]\nexclusive_replay_saves=false\n[timing]\ntrigger_on_round_end=false\ntrim_mode="smart"'
+               '\n[output]\ntrim_mode="full_round"')
+    config = load_config(path)
+    assert config.output.trim_mode == "smart"
+    write_config(path, config)
+    data = tomllib.loads(path.read_text(encoding="utf-8"))
+    assert "exclusive_replay_saves" not in data["obs"]
+    assert not {"trigger_on_round_end", "trim_mode"} & data["timing"].keys()
 
 
 def test_moving_to_new_pc_follows_obs_without_copying_secrets_or_resetting_rules(tmp_path, monkeypatch):
@@ -327,7 +332,7 @@ def test_config_partial_defaults_and_password_override(tmp_path, monkeypatch):
 def test_smart_override_and_opt_in_rules(tmp_path):
     path = _put(tmp_path / "config.toml", '[timing]\ntrim_mode = "smart"\n[rules]\nawp_min_kills = 2')
     config = load_config(path)
-    assert config.timing.trim_mode == config.output.trim_mode == "smart"
+    assert config.output.trim_mode == "smart"
     assert config.rules.awp_min_kills == 2 and config.rules.fast_triple_kill_window_sec == 0
     path.write_text("[rules]\nheadshot_streak_min = 1")
     with pytest.raises(ValueError, match="headshot_streak_min"):

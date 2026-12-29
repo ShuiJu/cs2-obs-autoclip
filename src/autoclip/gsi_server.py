@@ -2,6 +2,7 @@
 
 import hmac
 import json
+import secrets
 from collections.abc import Callable, Mapping
 
 from aiohttp import web
@@ -22,6 +23,7 @@ class GsiServer:
         if not config.auth_token.strip() or config.auth_token == "auto":
             raise ValueError("GSI requires a configured auth_token; run init-config or install-gsi")
         self.config = config
+        self.control_key = secrets.token_bytes(32)
         self._token = config.auth_token.encode("utf-8")
         self._on_payload = on_payload
         self._status = status
@@ -91,9 +93,10 @@ class GsiServer:
     def _authorized(self, request: web.Request, token: object = None) -> bool:
         if token is None:
             token = self._bearer(request)
-        return isinstance(token, str) and hmac.compare_digest(
-            token.encode("utf-8", errors="surrogatepass"), self._token
-        )
+        if not isinstance(token, str):
+            return False
+        value = token.encode("utf-8", errors="surrogatepass")
+        return hmac.compare_digest(value, self._token) or hmac.compare_digest(value, self.control_key.hex().encode())
 
     async def _status_get(self, request: web.Request) -> web.Response:
         if not self._authorized(request):

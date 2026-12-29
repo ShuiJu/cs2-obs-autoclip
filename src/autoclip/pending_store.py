@@ -77,16 +77,13 @@ class PendingClip:
 
     @property
     def source(self) -> Path:
-        if self.owned:
-            # Derivable from the durable job even if the process dies during staging.
-            return self.replay_path.with_name(f"AutoClip-{self.record_id}{self.replay_path.suffix}")
         return self.replay_path
 
     def to_record(self) -> dict[str, Any]:
         context = asdict(self.context)
         context["special_tags"] = sorted(self.context.special_tags)
         return {
-            "version": 3,
+            "version": 4,
             "id": self.record_id,
             "identity": asdict(self.identity) if self.identity else None,
             "generation": self.generation,
@@ -183,7 +180,7 @@ def _parse(value: object) -> PendingClip:
     if not isinstance(value, dict):
         raise ValueError("record is not an object")
     version = value.get("version", 1)
-    if type(version) is not int or version not in {1, 2, 3}:
+    if type(version) is not int or version not in {1, 2, 3, 4}:
         raise ValueError("Unsupported pending clip version")
     record_id = _valid_id(value.get("id"))
     replay_path = value.get("replay_path")
@@ -206,6 +203,12 @@ def _parse(value: object) -> PendingClip:
         raise ValueError("Invalid ownership evidence")
     if owned and (not Path(replay_path).is_absolute() or not Path(replay_path).name):
         raise ValueError("Invalid managed replay path")
+    if owned and version < 4:
+        # v1.0 could already have moved the recording before shutdown.
+        original = Path(replay_path)
+        staged = original.with_name(f"AutoClip-{record_id}{original.suffix}")
+        if staged.exists():
+            replay_path = str(staged)
     target = Path(value["target"]) if value.get("target") else None
     target_identity = ReplayIdentity.parse(value.get("target_identity"))
     if bool(target) != bool(target_identity):

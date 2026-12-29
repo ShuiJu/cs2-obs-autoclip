@@ -1,6 +1,6 @@
-# CS2-OBS-AutoClip · Power-Up Edition
+# CS2-OBS-AutoClip · v1.1.0
 
-AutoClip uses official CS2 Game State Integration (GSI) and OBS Studio’s Replay Buffer. It tracks your SteamID, asks OBS to save qualifying rounds during play, and defers local archival until CS2 has exited. It needs no game injection, memory access, frame capture or second encoder.
+AutoClip uses official CS2 Game State Integration (GSI) and OBS Studio’s Replay Buffer. It tracks your SteamID, asks OBS to save qualifying rounds during play, and defers local archival until CS2 has exited. It needs no game injection, memory access, frame capture or additional gameplay encoder.
 
 ## Windows 安装包（Windows 10/11 x64）
 
@@ -9,7 +9,11 @@ AutoClip uses official CS2 Game State Integration (GSI) and OBS Studio’s Repla
 3. 从桌面或开始菜单启动，核对本机设置并确认安装 GSI。未检测到 CS2 时，在 **设置 → 安装 CS2 GSI** 选择 `game/csgo/cfg`。缺少 FFmpeg 或 FFprobe 时可通过 WinGet 安装，也可保留完整回放。
 4. 重启 CS2，保持 OBS 打开，点击 **启动服务**。在 **设置 → 运行诊断** 查看连接、回放缓存、存储和待恢复任务。最小化后控制台暂停轮询。关闭窗口不会停止服务，结束值守请点击 **停止服务**。
 
-升级或更改配置前请先停止服务并关闭窗口。运行新安装包后，建议重新安装 GSI 并重启 CS2 以更新订阅。换电脑可用 **设置 → 检测并配置本机**，保留原有规则、令牌和输出目录。若原磁盘已不可用，请手动修改输出路径。
+**从 v1.0.0 升级**时先停止旧服务并关闭旧窗口，再覆盖安装。原有配置可直接读取。旧版非空的 `[timing] trim_mode` 仍按原优先级迁移，`exclusive_replay_saves` 和 `trigger_on_round_end` 会被忽略。新版默认会在安全剪辑后清理符合条件的 OBS 原片。希望保留双份录像时，请先在偏好设置中关闭清理。
+
+**设置 → 偏好设置** 可调整普通模式和搭档模式的击杀门槛、剪辑方式、原片清理、高光目录和 Windows 登录启动。修改配置后可直接停止并重新启动服务，无需重开窗口。切换目录前请等旧目录的待处理任务完成。登录启动使用当前用户的计划任务，手动停止服务不会取消下次登录启动。诊断窗口可选中文字或复制整份结果。
+
+**精简垃圾时间** 只在录像仍存在、击杀时间齐全且相邻击杀间隔超过前后留白之和时显示。默认导出保留中间的走位和交流。退出 CS2 后，点击高光右侧的按钮可一次精简所有超长间隔，保留前一次击杀后一半的收尾和下一次击杀前一半的铺垫。例如前留 10 秒、后留 5 秒时，20 秒的间隔会缩到 7.5 秒。精简会重新编码并替换这段高光，成功后无法撤销。需要两版时请先自行备份。
 
 配置和日志位于 `%LOCALAPPDATA%\CS2-OBS-AutoClip`。卸载保留这些数据和录像，仅移除 Steam 自动定位到且内容与当前配置完全一致的 AutoClip GSI 文件。手动安装到非标准位置的 GSI 可能需要自行移除。
 
@@ -37,27 +41,29 @@ Every command accepts `--config <path>` after the subcommand. Keep `config.toml`
 | --- | --- |
 | `gui [--setup]` | Open the dashboard or offer machine setup. Visible polling runs every two seconds. While minimized the worker blocks without timed wakeups or periodic HTTP requests. Restore refreshes once. |
 | `run [--log-file <path>]` | Run in the foreground with a persistent, reconnecting OBS connection. Ctrl+C allows up to 15 seconds to flush accepted work. |
-| `status` | Check CS2 discovery, GSI endpoint, token, subscriptions and activity, daemon identity and workers, OBS, buffer state, retention, overwrite/remux risk, storage, recovery, tools and startup task. The GUI uses the same diagnostics. |
+| `status` | Check CS2 discovery, GSI endpoint, token, subscriptions and activity, daemon identity and workers, OBS, buffer state, retention, overwrite/remux risk, storage, recovery, tools and startup task. The GUI shows a copyable Chinese summary. |
 | `probe-obs [--trigger-save]` | Check connectivity and buffer state. Only `--trigger-save` requests a real OBS save and can start the buffer. |
 | `simulate` | Evaluate a warmup 5K and a live 4K/2HS locally. No packets or files are written. |
 | `simulate --e2e [--port <port>]` | Send those rounds to the running service. **Can create real replays and change round state.** Use only outside a match. |
 | `init-config [--force] [--ffmpeg-dir <dir>]` | Generate local settings. `--force` replaces existing settings, retaining a readable GSI token. |
 | `uninstall-gsi [--cs2-cfg-dir <path>]` | Remove only the unchanged matching AutoClip file. |
 
-`Open-AutoClip-GUI.cmd` opens the dashboard. `.\Run-AutoClip.ps1` forwards commands to Python using the same TOML parser and identity checks as the GUI. `install-service` registers and starts a logon task with a five-minute watchdog. `start-bg` enables it or starts a detached daemon if absent. `stop-bg` disables persistence and waits for process exit. `uninstall-service` also removes the matching task. Background logs rotate under `logs/` beside the config.
+`Open-AutoClip-GUI.cmd` opens the dashboard. `.\Run-AutoClip.ps1` forwards commands to Python using the same TOML parser and identity checks as the GUI. `install-service` registers and starts a logon task with a five-minute watchdog. `start-bg` enables it or starts a detached daemon if absent. `stop-bg` disables the CLI watchdog and waits for process exit. The GUI logon-only task remains enabled until deselected. `uninstall-service` also removes the matching task. Background logs rotate under `logs/` beside the config.
 
 ## What gets saved
 
 - Defaults skip warmup, save 3+ kills in eligible modes or 2+ in Wingman, and accept high-confidence knife or Zeus kills. Spectator switches preserve your earlier kills. One qualifying round normally produces one save after the round tail. A late qualifying kill can extend the tail. A separate deadline can save early to protect the first kill.
-- Optional fast doubles/triples, headshot streaks, perfect headshot rounds, AWP multi-kills and post-death kills start disabled. GSI reports counters. Batched kills retain timing uncertainty, fast rules use conservative interval bounds, and weapon attribution is inferred. Five kills are factual. ACE is inferred only in competitive/Premier modes. AutoClip makes no clutch claim.
-- `kills_window` pads the first and last reliable kills. `full_round` prefers the observed live start. `smart` adds knife/Zeus approach time and can include death or nearby round confirmation. Uncertain timing can fall back to the observed round or full replay. `none` copies the whole replay. A `[timing]` trim mode overrides `[output]`.
-- FFmpeg uses stream copy, so keyframes affect cuts. FFprobe checks video frames and duration before a trim is accepted. Missing tools, unsafe windows or failed validation preserve the complete replay. `highlights.jsonl` records rule evidence, timing confidence, coverage and fallback reasons. The dashboard reads the newest 100 records.
+- Optional fast doubles/triples, headshot streaks, perfect headshot rounds, AWP multi-kills and post-death kills start disabled. GSI reports counters. A multi-kill increase within one second retains a shared observation time per kill. Fast rules use the longest plausible interval. Mid-round attachment and long sample gaps can still leave times unknown. Weapon tags use ammo changes and equipment history.
+- Set `[output] trim_mode` to `kills_window` (default), `full_round`, `smart` or `none`. Smart mode adds approach time for knife/Zeus kills and can include death or nearby round confirmation. Padding is clamped to available footage. Uncertain timing can fall back to the observed round or full replay.
+- Automatic stream copy normalizes timestamps and can include up to one extra GOP before the requested window. FFprobe checks the actual duration, decodable video, and every source audio track. Missing tools, unsafe windows or failed validation preserve the complete replay. The dashboard shows the newest 100 records from `highlights.jsonl`, using measured duration when available.
+- Manual compaction is available once per eligible export. It keeps both outer edges, re-encodes the selected segments as H.264/AAC, and updates duration, kill offsets and `compacted` after validation. It needs FFmpeg and FFprobe. Failed edits leave the prior clip in place.
 
 ## Recovery and ownership
 
 - Each job has an atomically replaced `pending/<clip-id>.json`. Startup imports the legacy `.pending_clips.json` and retains a migration backup. A separate local recovery journal retries failed queue writes. If both stores fail, recovery depends on the running daemon. Check degraded status and logs before stopping.
-- Process checks run on demand. Blocked work waits through running or uncertain CS2 detection. Each archival tool launch requires confirmed absence. With no pending work the daemon performs no recurring process scans.
-- Shared saves retain OBS originals by default. Use `exclusive_replay_saves = true` only for a sole local saver with unique names and no automatic remux. Avoid manual saves during capture because OBS save events have no request ID. Only exclusively staged, identity-verified sources with a validated, non-partial trim are eligible for `delete_raw_replay_after_trim`.
+- Process checks run on demand. Running or unknown CS2 state defers archival and blocks manual editing. A game relaunch interrupts an active media job. The daemon retries failed archives with backoff and clears the error after recovery. With no pending work it performs no recurring process scans.
+- Local OBS recordings stay at their original paths without long-lived read locks. Use unique OBS filenames. A replaced or missing source cannot be safely attributed to a pending job. OBS broadcasts save events without request IDs, so avoid simultaneous manual and automatic saves. An independent manual save does not disable cleanup for subsequent requests.
+- `delete_raw_replay_after_trim = true` is the default. Cleanup requires an acknowledged, uncontested local save, a matching source identity, and a complete, verified export. Raw copies, partial captures, conflicts, and failed validation retain the source. Set this option to `false` to keep all originals.
 
 ## Build the Windows installer
 

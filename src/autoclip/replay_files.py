@@ -4,7 +4,7 @@ import os
 from contextlib import contextmanager
 from pathlib import Path
 
-from .pending_store import PendingClip, ReplayIdentity
+from .pending_store import ReplayIdentity
 
 
 def move_new(source: Path, target: Path) -> None:
@@ -16,50 +16,20 @@ def move_new(source: Path, target: Path) -> None:
         source.unlink()
 
 
-def pin(path: Path, identity: ReplayIdentity) -> int | None:
-    """Share read only on Windows, blocking template reuse for the life of the job."""
+@contextmanager
+def pinned(path: Path, identity: ReplayIdentity):
+    """Protect the verified export only during the final raw deletion."""
     handle = None
     if os.name == "nt":
         import _winapi
 
-        handle = _winapi.CreateFile(str(path), _winapi.GENERIC_READ,
-                                    1, 0, _winapi.OPEN_EXISTING, 0, 0)
+        handle = _winapi.CreateFile(str(path), _winapi.GENERIC_READ, 1, 0, _winapi.OPEN_EXISTING, 0, 0)
     try:
         identity.verify(path)
-    except BaseException:
-        release(handle)
-        raise
-    return handle
-
-
-def preserve(record: PendingClip) -> int | None:
-    """Stage only after the job is durable. Restart can finish an interrupted move."""
-    identity = record.identity
-    if identity is None:
-        raise ValueError("Missing source identity")
-    if record.owned:
-        if not record.source.exists():
-            identity.verify(record.replay_path)
-            move_new(record.replay_path, record.source)
-        identity.verify(record.source)
-        return None
-    return pin(record.source, identity)
-
-
-def release(handle: int | None) -> None:
-    if handle is not None:
-        import _winapi
-
-        _winapi.CloseHandle(handle)
-
-
-@contextmanager
-def pinned(path: Path, identity: ReplayIdentity):
-    handle = pin(path, identity)
-    try:
         yield
     finally:
-        release(handle)
+        if handle is not None:
+            _winapi.CloseHandle(handle)
 
 
 def delete_verified(path: Path, expected: ReplayIdentity) -> None:
@@ -84,4 +54,4 @@ def delete_verified(path: Path, expected: ReplayIdentity) -> None:
         if not dispose(handle, 4, ctypes.byref(flag), ctypes.sizeof(flag)):
             raise ctypes.WinError(ctypes.get_last_error())
     finally:
-        release(handle)
+        _winapi.CloseHandle(handle)

@@ -112,7 +112,8 @@ class Win32ProcessDetector(ProcessDetector):
             if not process_first(snapshot, ctypes.byref(entry)):
                 raise OSError(ctypes.get_last_error(), "Cannot read process snapshot")
             while True:
-                if entry.szExeFile.casefold() == self.process_name:
+                # A custom process name can add a blocker, never bypass CS2.
+                if entry.szExeFile.casefold() in ("cs2.exe", self.process_name):
                     return True
                 if not process_next(snapshot, ctypes.byref(entry)):
                     break
