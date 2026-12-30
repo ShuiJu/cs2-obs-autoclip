@@ -364,6 +364,26 @@ class ObsClient:
         except TimeoutError as error:
             raise ObsError(f"Timed out waiting for OBS {request_type}") from error
 
+    async def capture_program_frame(self, *, width: int, height: int) -> bytes:
+        """Capture the current program scene without consulting OBS Preview."""
+        scene = await self.request("GetCurrentProgramScene")
+        scene_name = scene.get("sceneName") or scene.get("currentProgramSceneName")
+        if not isinstance(scene_name, str) or not scene_name:
+            raise ObsError("OBS did not report a current program scene")
+        screenshot = await self.request("GetSourceScreenshot", {
+            "sourceName": scene_name,
+            "imageFormat": "png",
+            "imageWidth": width,
+            "imageHeight": height,
+        })
+        image_data = screenshot.get("imageData")
+        if not isinstance(image_data, str):
+            raise ObsError("OBS did not return imageData")
+        try:
+            return base64.b64decode(image_data.split(",", 1)[-1], validate=True)
+        except ValueError as error:
+            raise ObsError("OBS returned invalid screenshot data") from error
+
     async def _request(self, session: _Session, request_type: str,
                        request_data: dict[str, Any] | None = None, *,
                        request_id: str | None = None, attempt: SaveAttempt | None = None) -> dict[str, Any]:

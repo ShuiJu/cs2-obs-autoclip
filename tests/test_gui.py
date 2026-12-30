@@ -361,12 +361,21 @@ def test_real_window_states_geometry_selection_and_cleanup(tmp_path, monkeypatch
         children = preferences.winfo_children()
         assert sum(isinstance(child, window.ttk.Spinbox) for child in children) == 2
         assert sum(isinstance(child, window.ttk.Checkbutton) for child in children) == 2
-        combo = next(child for child in children if isinstance(child, window.ttk.Combobox))
-        popdown = window.root.tk.call("ttk::combobox::PopdownWindow", str(combo))
+        mode, sound = [child for child in children if isinstance(child, window.ttk.Combobox)]
+        assert sound.instate(["readonly"]) and sound.get() == "默认提示音"
+        assert tuple(sound.cget("values")) == ("默认提示音", "Steam 警告音")
+        assert (sound.winfo_x(), sound.winfo_width()) == (mode.winfo_x(), mode.winfo_width())
         field = window.ttk.Style(window.root).lookup("TCombobox", "fieldbackground", ("readonly",))
         assert field == "#202938"
-        assert str(window.root.tk.call(f"{popdown}.f.l", "cget", "-background")) == field
-        preferences.destroy()
+        for combo in (mode, sound):
+            popdown = window.root.tk.call("ttk::combobox::PopdownWindow", str(combo))
+            assert str(window.root.tk.call(f"{popdown}.f.l", "cget", "-background")) == field
+        sound.current(1)
+        with patch.object(window, "_operation") as operation:
+            next(child for child in children if isinstance(child, window.ttk.Button)
+                 and child.cget("text") == "保存").invoke()
+            action, (options, _) = operation.call_args.args[0]
+            assert action == "save-preferences" and options["frozen_frame_sound"] == "steam"
         for button in (window.service_button, window.settings_button, window.play_button, window.locate_button):
             assert button.winfo_exists()
         assert all(text not in window.root.winfo_toplevel().tk.call("wm", "title", window.root._w) for text in ("GSI", "Launch daemon", "/status"))
@@ -381,15 +390,21 @@ def test_preferences_keep_secrets_on_disk_and_change_packaged_startup(tmp_path, 
     monkeypatch.setenv("OBS_WEBSOCKET_PASSWORD", "runtime-only")
     monkeypatch.setattr("sys.frozen", True, raising=False)
     worker = DaemonController(load_config(path), path, queue.Queue())
+    assert worker.config.obs.frozen_frame_sound == "default"
     with patch.object(worker, "set_autostart") as change:
         worker._dispatch(("save-preferences", (dict(kills=4, wingman=1, mode="smart", delete=False,
-                                                    folder="new clips"), True)))
+                                                    folder="new clips", frozen_frame_sound="steam"), True)))
         change.assert_called_once_with(True)
     assert worker.manage_task and worker.config.rules.min_round_kills == 4
     assert worker.config.rules.wingman_min_round_kills == 1 and worker.config.rules.awp_min_kills == 3
     assert worker.config.output.output_dir == tmp_path / "new clips" and worker.config.output.trim_mode == "smart"
     assert not worker.config.output.delete_raw_replay_after_trim
+    assert worker.config.obs.frozen_frame_sound == load_config(path).obs.frozen_frame_sound == "steam"
     assert "runtime-only" not in path.read_text() and "disk" in path.read_text()
+    with pytest.raises(ValueError, match="frozen_frame_sound"):
+        worker._dispatch(("save-preferences", (dict(kills=4, wingman=1, mode="smart", delete=False,
+                                                    folder="new clips", frozen_frame_sound="invalid"), None)))
+    assert load_config(path).obs.frozen_frame_sound == "steam"
 
 
 def test_compact_action_requires_existing_eligible_file(tmp_path):

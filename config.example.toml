@@ -11,6 +11,7 @@ password = ""                        # OBS_WEBSOCKET_PASSWORD overrides this
 replay_buffer_seconds = 180.0        # Match OBS. Must exceed pre_kill_lead_sec + 3. Memory can limit coverage.
 auto_start_replay_buffer = true
 capture_only = false                # Required for remote OBS. Save in OBS without local archival or cleanup.
+frozen_frame_sound = "default"      # "default" = bundled warning.mp3 (0 dB) | "steam" = Steam warning.wav (-6 dB)
 
 [rules]
 ignore_warmup = true
@@ -46,4 +47,4 @@ below_normal_priority = true
 bind_to_ecores = true
 eco_qos = false
 cs2_process_name = "cs2.exe"             # CS2 is always checked, even if a custom name is added.
-cs2_poll_interval_sec = 2.0          # Minimum 0.5. Only poll while blocked. Unknown detection backs off.
+cs2_poll_interval_sec = 2.0          # Archival only. Minimum 0.5. Only poll while blocked. Unknown detection backs off.

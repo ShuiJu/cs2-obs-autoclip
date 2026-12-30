@@ -960,32 +960,35 @@ class AutoClipWindow:
         dialog = self._popup("偏好设置")
         dialog.resizable(False, False)
         modes = {"kills_window": "首杀前至末杀后", "smart": "智能剪辑", "full_round": "完整回合", "none": "完整回放"}
+        sounds = {"default": "默认提示音", "steam": "Steam 警告音"}
         rules, output = self.config.rules, self.config.output
         kills = tk.StringVar(dialog, str(rules.min_round_kills))
         wingman = tk.StringVar(dialog, str(rules.wingman_min_round_kills))
         mode = tk.StringVar(dialog, modes[output.trim_mode])
+        sound = tk.StringVar(dialog, sounds[self.config.obs.frozen_frame_sound])
         folder = tk.StringVar(dialog, str(output.output_dir))
         delete = tk.BooleanVar(dialog, output.delete_raw_replay_after_trim)
         logon = tk.BooleanVar(dialog, startup == "enabled")
         px = self.px
-        for i, label in enumerate(("普通模式击杀门槛", "搭档模式击杀门槛", "剪辑方式", "高光保存目录")):
+        for i, label in enumerate(("普通模式击杀门槛", "搭档模式击杀门槛", "剪辑方式", "画面冻结提示音", "高光保存目录")):
             ttk.Label(dialog, text=label).grid(row=i, column=0, sticky="w", padx=(0, px(24)), pady=px(12))
         for i, variable in enumerate((kills, wingman)):
             ttk.Spinbox(dialog, from_=1, to=128, width=7, textvariable=variable, font=(_FONT, 10)).grid(
                 row=i, column=1, sticky="w")
-        ttk.Combobox(dialog, values=list(modes.values()), state="readonly", textvariable=mode,
-                     font=(_FONT, 10), cursor="hand2").grid(row=2, column=1, sticky="ew")
-        ttk.Entry(dialog, textvariable=folder, width=34, font=(_FONT, 10)).grid(row=3, column=1, sticky="ew")
+        for i, (choices, variable) in enumerate(((modes, mode), (sounds, sound)), start=2):
+            ttk.Combobox(dialog, values=list(choices.values()), state="readonly", textvariable=variable,
+                         font=(_FONT, 10), cursor="hand2").grid(row=i, column=1, sticky="ew")
+        ttk.Entry(dialog, textvariable=folder, width=34, font=(_FONT, 10)).grid(row=4, column=1, sticky="ew")
 
         def browse() -> None:
             selected = filedialog.askdirectory(parent=dialog, title="选择高光保存目录", initialdir=folder.get())
             if selected:
                 folder.set(selected)
 
-        ttk.Button(dialog, text="浏览…", command=browse).grid(row=3, column=2, padx=(px(8), 0))
-        tk.Frame(dialog, bg=_BORDER, height=1).grid(row=4, column=0, columnspan=3, sticky="ew", pady=px(12))
+        ttk.Button(dialog, text="浏览…", command=browse).grid(row=4, column=2, padx=(px(8), 0))
+        tk.Frame(dialog, bg=_BORDER, height=1).grid(row=5, column=0, columnspan=3, sticky="ew", pady=px(12))
         for i, (label, variable) in enumerate((("剪辑并验证成功后删除 OBS 原片", delete),
-                                               ("登录 Windows 时自动启动后台服务", logon)), start=5):
+                                               ("登录 Windows 时自动启动后台服务", logon)), start=6):
             check = ttk.Checkbutton(dialog, text=label, variable=variable, cursor="hand2")
             check.grid(row=i, column=0, columnspan=3, sticky="w", pady=px(4))
         if startup not in {"missing", "disabled", "enabled"}:
@@ -999,16 +1002,17 @@ class AutoClipWindow:
                     raise ValueError
             except ValueError:
                 error.configure(text="请填写正整数击杀门槛和高光保存目录。")
-                error.grid(row=7, column=0, columnspan=3, sticky="w", pady=px(5))
+                error.grid(row=8, column=0, columnspan=3, sticky="w", pady=px(5))
                 return
             options = dict(kills=values[0], wingman=values[1], mode=next(k for k in modes if modes[k] == mode.get()),
+                           frozen_frame_sound=next(k for k in sounds if sounds[k] == sound.get()),
                            delete=delete.get(), folder=folder.get())
             change = logon.get() if logon.get() != (startup == "enabled") else None
             dialog.destroy()
             self._operation(("save-preferences", (options, change)))
 
-        ttk.Button(dialog, text="取消", command=dialog.destroy).grid(row=8, column=1, sticky="e", pady=(px(16), 0))
-        ttk.Button(dialog, text="保存", style="Primary.TButton", command=save).grid(row=8, column=2, pady=(px(16), 0))
+        ttk.Button(dialog, text="取消", command=dialog.destroy).grid(row=9, column=1, sticky="e", pady=(px(16), 0))
+        ttk.Button(dialog, text="保存", style="Primary.TButton", command=save).grid(row=9, column=2, pady=(px(16), 0))
         self._show_dialog(dialog)
 
     def _styles(self) -> None:

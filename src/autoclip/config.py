@@ -31,6 +31,11 @@ class ObsConfig:
     auto_start_replay_buffer: bool = True
     follow_local_settings: bool = False
     capture_only: bool = False
+    frozen_frame_sound: str = "default"
+
+    def __post_init__(self) -> None:
+        if self.frozen_frame_sound not in ("default", "steam"):
+            raise ConfigError("obs.frozen_frame_sound must be default or steam")
 
 
 @dataclass(frozen=True)
@@ -238,7 +243,8 @@ def write_config(path: Path, config: AppConfig) -> None:
         Path(temporary).unlink(missing_ok=True)
 
 
-def save_preferences(path: Path, *, kills: int, wingman: int, mode: str, delete: bool, folder: str) -> AppConfig:
+def save_preferences(path: Path, *, kills: int, wingman: int, mode: str, delete: bool, folder: str,
+                     frozen_frame_sound: str | None = None) -> AppConfig:
     """Apply just the editable fields to the latest disk copy, never runtime secrets."""
     disk = _load(path)
     if min(kills, wingman) < 1 or mode not in {"none", "full_round", "kills_window", "smart"}:
@@ -250,7 +256,8 @@ def save_preferences(path: Path, *, kills: int, wingman: int, mode: str, delete:
         raise ConfigError("保存路径必须是文件夹。")
     rules = replace(disk.rules, min_round_kills=kills, wingman_min_round_kills=wingman)
     output = replace(disk.output, trim_mode=mode, delete_raw_replay_after_trim=delete, output_dir=destination)
-    write_config(path, replace(disk, rules=rules, output=output))
+    obs = disk.obs if frozen_frame_sound is None else replace(disk.obs, frozen_frame_sound=frozen_frame_sound)
+    write_config(path, replace(disk, rules=rules, output=output, obs=obs))
     return load_config(path)
 
 

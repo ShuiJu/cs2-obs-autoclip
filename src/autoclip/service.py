@@ -15,6 +15,7 @@ from .clipper import Clipper, MediaBlocked, _disk, _finish, published
 from .config import AppConfig
 from .cs2_detector import Cs2ExitGate, ProcessDetector, ProcessState, default_process_detector
 from .daemon_control import PROTOCOL, config_identity, live_endpoint
+from .frame_watchdog import FrameWatchdog, FrameWatchdogObs, WindowsAudioAlert
 from .gsi_server import GsiServer
 from .instance_lock import InstanceLock
 from .obs_ws import ObsClient, ObsError, ObsExpired, ObsNotSubmitted, SaveAttempt
@@ -26,9 +27,7 @@ logger = logging.getLogger(__name__)
 _MAX_CAPTURES = 8
 
 
-class ReplayClient(Protocol):
-    @property
-    def connected(self) -> bool: ...
+class ReplayClient(FrameWatchdogObs, Protocol):
     async def wait_ready(self) -> None: ...
     async def run(self) -> None: ...
     async def close(self) -> None: ...
@@ -56,6 +55,7 @@ class AutoClipService:
         self._obs = obs if obs is not None else ObsClient(config.obs, clock=clock)
         detector = cs2_detector if cs2_detector is not None else default_process_detector(config.system.cs2_process_name)
         self._cs2_gate = Cs2ExitGate(detector, interval=config.system.cs2_poll_interval_sec)
+        self._frame_watchdog = FrameWatchdog(self._obs, detector, sound=WindowsAudioAlert(config.obs.frozen_frame_sound))
         self._clipper = clipper
         self._archiver = Clipper(config, detector=detector)
         self._state = RoundStateMachine(config.rules, config.timing, config.obs, clock=clock,
@@ -113,6 +113,7 @@ class AutoClipService:
                 for record in recovery:
                     self._defer_persistence(record)
                 self._watch("cs2", await self._cs2_gate.start())
+                self._watch("frame-watchdog", await self._frame_watchdog.start())
                 port = await self.gsi.start()
                 if self._config_path is not None:
                     self._binding = live_endpoint(self._config_id)
@@ -138,6 +139,7 @@ class AutoClipService:
 
     async def _shutdown(self, flush: bool, timeout: float) -> None:
         try:
+            self._frame_watchdog.request_stop()  # Silence alerts before the replay flush.
             for timer, decision in tuple(self._timers.values()):
                 timer.cancel()
                 if flush:
@@ -177,6 +179,7 @@ class AutoClipService:
                                    else CaptureState.FAILED)
                     self._saves.task_done()
                 await self._cs2_gate.close()
+                await self._frame_watchdog.close()
                 await self._obs.close()
                 logger.info("Shutdown: confirmed=%d persisted=%d archived=%d expired=%d failed=%d "
                             "ambiguous=%d pending=%d unpersisted=%s",
@@ -257,6 +260,7 @@ class AutoClipService:
             return False
         self._gsi_packets += 1
         self._last_gsi_at = self._clock()
+        self._frame_watchdog.note_cs2_activity()
         decision = self._state.ingest(payload, now=self._last_gsi_at)
         if decision is not None:
             self._schedule(decision)

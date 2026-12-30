@@ -8,6 +8,7 @@ analysis = Analysis(
     pathex=[str(root / "src")],
     datas=[
         (str(icon), "assets"),
+        (str(root / "assets" / "warning.mp3"), "assets"),
         (str(root / "cfg" / "gamestate_integration_autoclip.cfg.tpl"), "cfg"),
     ],
 )
