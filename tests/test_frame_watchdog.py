@@ -116,8 +116,10 @@ def test_watchdog_is_dormant_until_cs2_activity_and_samples_on_five_minute_caden
                 await asyncio.sleep(0.005)
             assert obs.captures == 2 and watchdog.alerts == 1
             detector.running = False
-            await asyncio.sleep(0.05)
-            assert not watchdog.active and not watchdog.frame_path.exists()
+            async with asyncio.timeout(1):
+                while watchdog.active:
+                    await asyncio.sleep(0.005)
+            assert not watchdog.frame_path.exists()
             assert sound.plays == sound.stops == 1
         finally:
             await watchdog.close()

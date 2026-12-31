@@ -1,8 +1,8 @@
-# CS2-OBS-AutoClip v1.2.0
+# CS2-OBS-AutoClip v1.2.1
 
 CS2-OBS-AutoClip 根据 CS2 官方 Game State Integration（GSI）事件和 OBS Studio 回放缓存自动保存高光。它跟踪你的 SteamID，在符合条件的回合结束时请求 OBS 保存录像，并将本地归档推迟到 CS2 退出后，减少游戏过程中的磁盘和编码开销。
 
-工具只使用 GSI 与 OBS WebSocket，不访问游戏内存、不注入游戏，也不安装额外的游戏编码器。普通模式默认保存单回合至少 3 次击杀的回放，搭档模式默认门槛为 2 次击杀；高置信度刀杀和 Zeus 击杀也会保存。
+工具不访问游戏内存、不注入游戏，也不安装额外的游戏编码器。普通模式默认保存单回合至少 3 次击杀的回放，搭档模式默认门槛为 2 次击杀；高置信度刀杀和 Zeus 击杀也会保存。
 
 ## 安装与首次使用
 
@@ -111,6 +111,14 @@ allowed_modes = ["competitive", "premier", "scrimcomp5v5", "wingman", "scrimcomp
 | Steam 警告音 | `frozen_frame_sound = "steam"` | Steam `resource/warning.wav`，`−6 dB` |
 
 保存后重启服务生效。默认音频无法播放时尝试 Steam 警告音；找不到或无法读取该 WAV 时使用合成提示音。
+
+## 显卡故障与 OBS 自动重启
+
+服务启动后，如果 Windows 系统日志出现新的 `nvlddmkm 153` 事件，或本机 OBS 当前日志新增 `887A0005`、`Device Removed Reason` 等设备丢失错误，AutoClip 会立即播放所选提示音并发出通知，无需等到下一次画面采样。启动前的旧记录不会触发提醒。
+
+本机 OBS 正在运行时，服务会尝试正常关闭并重启 OBS，恢复回放缓存。若 OBS 无响应，服务会强制结束原进程。重启会中断录制或直播，未保存的回放可能丢失。连续报错时，需连续 5 分钟未出现新错误才会再次尝试。
+
+OBS 未运行时不会自动启动。权限不足时，请按通知手动重启 OBS。远程或仅采集模式只提醒本机显卡事件，不读取本机 OBS 日志，也不重启 OBS。
 
 ## 原片清理与恢复
 

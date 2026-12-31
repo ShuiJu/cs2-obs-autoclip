@@ -15,7 +15,8 @@ from .clipper import Clipper, MediaBlocked, _disk, _finish, published
 from .config import AppConfig
 from .cs2_detector import Cs2ExitGate, ProcessDetector, ProcessState, default_process_detector
 from .daemon_control import PROTOCOL, config_identity, live_endpoint
-from .frame_watchdog import FrameWatchdog, FrameWatchdogObs, WindowsAudioAlert
+from .frame_watchdog import FrameWatchdog, FrameWatchdogObs, WindowsAudioAlert, WindowsBalloonNotifier
+from .gpu_watchdog import GpuWatchdog
 from .gsi_server import GsiServer
 from .instance_lock import InstanceLock
 from .obs_ws import ObsClient, ObsError, ObsExpired, ObsNotSubmitted, SaveAttempt
@@ -55,7 +56,10 @@ class AutoClipService:
         self._obs = obs if obs is not None else ObsClient(config.obs, clock=clock)
         detector = cs2_detector if cs2_detector is not None else default_process_detector(config.system.cs2_process_name)
         self._cs2_gate = Cs2ExitGate(detector, interval=config.system.cs2_poll_interval_sec)
-        self._frame_watchdog = FrameWatchdog(self._obs, detector, sound=WindowsAudioAlert(config.obs.frozen_frame_sound))
+        self._audio = WindowsAudioAlert(config.obs.frozen_frame_sound)
+        self._notifier = WindowsBalloonNotifier()
+        self._frame_watchdog = FrameWatchdog(self._obs, detector, sound=self._audio, notifier=self._notifier)
+        self._gpu_watchdog = GpuWatchdog(config.obs, self._obs, self._audio, self._notifier)
         self._clipper = clipper
         self._archiver = Clipper(config, detector=detector)
         self._state = RoundStateMachine(config.rules, config.timing, config.obs, clock=clock,
@@ -123,6 +127,7 @@ class AutoClipService:
                 self._watch("save", asyncio.create_task(self._save_worker(), name="autoclip-save"))
                 self._watch("clip", asyncio.create_task(self._clip_worker(), name="autoclip-clip"))
                 self._watch("recovery", asyncio.create_task(self._retry_worker(), name="autoclip-recovery"))
+                await self._gpu_watchdog.start()
                 self._started_at = self._clock()
                 return port
             except BaseException:
@@ -139,7 +144,10 @@ class AutoClipService:
 
     async def _shutdown(self, flush: bool, timeout: float) -> None:
         try:
+            self._gpu_watchdog.request_stop()
             self._frame_watchdog.request_stop()  # Silence alerts before the replay flush.
+            await self._audio.close()
+            await self._notifier.close()
             for timer, decision in tuple(self._timers.values()):
                 timer.cancel()
                 if flush:
@@ -167,6 +175,7 @@ class AutoClipService:
                     logger.warning("Shutdown flush timed out")
         finally:
             try:
+                await self._gpu_watchdog.close()
                 for task in self._tasks.values():
                     task.cancel()
                 results = await asyncio.gather(*self._tasks.values(), return_exceptions=True)

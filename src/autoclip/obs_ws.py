@@ -8,6 +8,7 @@ import logging
 import time
 import uuid
 from collections.abc import Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
@@ -435,6 +436,7 @@ class ObsClient:
 
     async def _start_replay(self, session: _Session) -> None:
         async with self._start_lock:
+            self._check_session(session)
             if session.active.is_set():
                 return
             self._state = ObsState.BUFFER_STARTING
@@ -451,6 +453,20 @@ class ObsClient:
             except TimeoutError:
                 if not await self._replay_active(session):
                     raise ObsError("Replay Buffer did not become active")
+
+    @asynccontextmanager
+    async def prepare_restart(self):
+        """Leave outputs idle for WM_CLOSE without having run() immediately rearm replay."""
+        async with self._start_lock:
+            session = self._session
+            if session is not None and self.replay_buffer_active:
+                try:
+                    async with asyncio.timeout(1.5):
+                        await self._request(session, "StopReplayBuffer")
+                        await session.stopped.wait()
+                except (ObsError, TimeoutError):
+                    logger.debug("OBS did not confirm replay shutdown before restart")
+            yield
 
     async def save_replay_buffer(self, timeout: float = 15.0, *, attempt: SaveAttempt | None = None) -> Path:
         """Serialize saves. Only a definitive rejection can disprove a wire submission."""

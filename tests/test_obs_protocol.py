@@ -118,6 +118,36 @@ def test_handshake_connect_is_idempotent_and_responses_follow_request_ids(auth):
     run(scenario)
 
 
+def test_restart_holds_off_automatic_buffer_rearm_until_close_attempt_finishes():
+    async def scenario():
+        rearmed = asyncio.Event()
+
+        async def script(ws):
+            await handshake(ws)
+            await respond(ws, await receive(ws, "StopReplayBuffer"))
+            await send(ws, 5, eventType="ReplayBufferStateChanged", eventData={"outputActive": False})
+            start = await receive(ws, "StartReplayBuffer")
+            rearmed.set()
+            await send(ws, 5, eventType="ReplayBufferStateChanged", eventData={"outputActive": True})
+            await respond(ws, start)
+
+        async with mock_obs(script) as client:
+            supervisor = asyncio.create_task(client.run())
+            try:
+                await client.wait_ready()
+                async with client.prepare_restart():
+                    assert not client.replay_buffer_active and not rearmed.is_set()
+                # If process shutdown fails, the existing connection must still recover.
+                await rearmed.wait()
+                while not client.replay_buffer_active:
+                    await asyncio.sleep(0.005)
+            finally:
+                await client.close()
+                await supervisor
+
+    run(scenario)
+
+
 def test_rejected_handshake_closes_and_surfaces_obs_error():
     async def scenario():
         async def script(ws):

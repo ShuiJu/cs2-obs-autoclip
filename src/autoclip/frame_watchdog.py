@@ -17,6 +17,7 @@ import time
 import wave
 import zlib
 from collections.abc import Callable
+from ctypes import wintypes as w
 from pathlib import Path
 from typing import Protocol
 
@@ -28,6 +29,7 @@ except ImportError:
 from .clipper import _disk
 from .cs2_detector import ProcessDetector, ProcessState
 from .steam_locator import _registry_steam_path
+from .win32 import bind
 
 logger = logging.getLogger(__name__)
 
@@ -82,7 +84,8 @@ def _bundled_warning_mp3_path() -> Path:
 
 def _mci(command: str) -> str:
     result = ctypes.create_unicode_buffer(64)
-    error = ctypes.windll.winmm.mciSendStringW(command, result, len(result), None)
+    send = bind(ctypes.windll.winmm, "mciSendStringW", w.DWORD, w.LPCWSTR, w.LPWSTR, w.UINT, w.HWND)
+    error = send(command, result, len(result), None)
     if error:
         raise OSError(error, f"MCI {command.split()[0]} failed")
     return result.value
@@ -180,12 +183,15 @@ class WindowsAudioAlert:
     def __init__(self, sound: str = "default") -> None:
         self._sound = sound
         self._worker: threading.Thread | None = None
+        self._purge: threading.Thread | None = None
+        self._fault_worker: threading.Thread | None = None
+        self._closed = False
         self._cancel = threading.Event()
         self._wav_playing = False
         self._wave_bytes: bytes | None = None
 
     def play(self) -> bool:
-        if os.name != "nt":
+        if self._closed or os.name != "nt":
             return False
         if self._worker is not None and self._worker.is_alive():
             return True
@@ -195,8 +201,29 @@ class WindowsAudioAlert:
         try:
             self._worker.start()
         except (OSError, RuntimeError):
+            self._worker = None
             return False
         return True
+
+    async def play_fault(self) -> None:
+        # PlaySound(None) stops *any* WAV in this process. Serialize cancellation
+        # and reuse the single configured player for both watchdogs.
+        if self._worker is not None and self._worker.is_alive():
+            self.stop()
+        await self._join()
+        if self.play():
+            self._fault_worker = self._worker
+
+    async def _join(self) -> None:
+        for worker in (self._worker, self._purge):
+            if worker is not None and worker.is_alive():
+                await asyncio.to_thread(worker.join)
+
+    async def close(self) -> None:
+        self._closed = True
+        self._fault_worker = None
+        self.stop()
+        await self._join()
 
     def _play_worker(self) -> None:
         if self._sound == "default":
@@ -221,7 +248,7 @@ class WindowsAudioAlert:
             self._wav_playing = False
 
     def stop(self) -> None:
-        if self._worker is None or self._cancel.is_set():
+        if self._worker is None or self._worker is self._fault_worker or self._cancel.is_set():
             return
         self._cancel.set()
         if not self._wav_playing:
@@ -229,6 +256,7 @@ class WindowsAudioAlert:
         worker = threading.Thread(target=self._purge_worker, name="autoclip-frozen-audio-stop", daemon=True)
         try:
             worker.start()
+            self._purge = worker
         except (OSError, RuntimeError):
             logger.debug("Windows audio alert stop failed", exc_info=True)
 
@@ -454,44 +482,33 @@ class FrozenFrameAlertGate:
 class WindowsBalloonNotifier:
     """Dispatch a tray balloon through Shell_NotifyIcon without activating a window."""
 
+    def __init__(self) -> None:
+        self._closed = threading.Event()
+        self._workers: list[threading.Thread] = []
+
     def __call__(self, title: str, message: str) -> bool:
-        if os.name != "nt":
+        if os.name != "nt" or self._closed.is_set():
             return False
         try:
             worker = threading.Thread(target=self._notify, args=(title, message),
                                       name="autoclip-frozen-notification", daemon=True)
             worker.start()
+            self._workers = [t for t in self._workers if t.is_alive()] + [worker]
             return True
         except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
             logger.debug("Windows notification dispatch failed", exc_info=True)
             return False
 
-    @staticmethod
-    def _notify(title: str, message: str) -> None:
+    async def close(self) -> None:
+        self._closed.set()
+        for worker in self._workers:
+            await asyncio.to_thread(worker.join)
+        self._workers.clear()
+
+    def _notify(self, title: str, message: str) -> None:
         user32 = ctypes.WinDLL("user32", use_last_error=True)
         shell32 = ctypes.WinDLL("shell32", use_last_error=True)
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         HWND = ctypes.c_void_p
-        WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, HWND, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t)
-        # ctypes defaults to 32-bit integers. Preserve native handles on Windows x64.
-        kernel32.GetModuleHandleW.restype = HWND
-        user32.CreateWindowExW.restype = HWND
-        user32.LoadIconW.restype = HWND
-        user32.SetTimer.restype = ctypes.c_size_t
-
-        class WNDCLASSW(ctypes.Structure):
-            _fields_ = [
-                ("style", ctypes.c_uint),
-                ("lpfnWndProc", WNDPROC),
-                ("cbClsExtra", ctypes.c_int),
-                ("cbWndExtra", ctypes.c_int),
-                ("hInstance", HWND),
-                ("hIcon", HWND),
-                ("hCursor", HWND),
-                ("hbrBackground", HWND),
-                ("lpszMenuName", ctypes.c_wchar_p),
-                ("lpszClassName", ctypes.c_wchar_p),
-            ]
 
         class NOTIFYICONDATAW(ctypes.Structure):
             _fields_ = [
@@ -526,25 +543,23 @@ class WindowsBalloonNotifier:
                 ("lPrivate", ctypes.c_uint),
             ]
 
-        callback = WNDPROC(("DefWindowProcW", user32))
-        class_name = f"CS2AutoClipNotify_{os.getpid()}_{threading.get_ident()}"
-        instance = HWND(kernel32.GetModuleHandleW(None))
-        window_class = WNDCLASSW(0, callback, 0, 0, instance, None, None, None, None, class_name)
-        registered = False
+        create = bind(user32, "CreateWindowExW", HWND, w.DWORD, w.LPCWSTR, w.LPCWSTR, w.DWORD,
+                      ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, HWND, w.HMENU,
+                      w.HINSTANCE, ctypes.c_void_p)
+        destroy = bind(user32, "DestroyWindow", w.BOOL, HWND)
+        load_icon = bind(user32, "LoadIconW", w.HICON, w.HINSTANCE, ctypes.c_void_p)
+        notify = bind(shell32, "Shell_NotifyIconW", w.BOOL, w.DWORD, ctypes.POINTER(NOTIFYICONDATAW))
+        peek = bind(user32, "PeekMessageW", w.BOOL, ctypes.POINTER(MSG), HWND, w.UINT, w.UINT, w.UINT)
+        dispatch = bind(user32, "DispatchMessageW", ctypes.c_ssize_t, ctypes.POINTER(MSG))
         hwnd = None
         added = False
-        timer_id = 0
         data = None
         try:
-            registered = bool(user32.RegisterClassW(ctypes.byref(window_class)))
-            if not registered and ctypes.get_last_error() != 1410:  # ERROR_CLASS_ALREADY_EXISTS
-                return
-            hwnd = HWND(user32.CreateWindowExW(
-                0, class_name, "", 0, 0, 0, 0, 0, ctypes.c_void_p(-3), None, instance, None
-            ))
+            # Built-in class, message-only parent. No visible window or callback lifetime.
+            hwnd = create(0, "STATIC", "", 0, 0, 0, 0, 0, HWND(-3), None, None, None)
             if not hwnd:
                 return
-            icon = user32.LoadIconW(None, ctypes.c_void_p(32516))  # IDI_INFORMATION
+            icon = load_icon(None, 32516)  # IDI_INFORMATION
             data = NOTIFYICONDATAW()
             data.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
             data.hWnd = hwnd
@@ -552,36 +567,26 @@ class WindowsBalloonNotifier:
             data.uFlags = 0x0002 | 0x0004  # NIF_ICON | NIF_TIP
             data.hIcon = icon
             data.szTip = "CS2 OBS AutoClip"
-            added = bool(shell32.Shell_NotifyIconW(0x00000000, ctypes.byref(data)))  # NIM_ADD
+            added = bool(notify(0, ctypes.byref(data)))  # NIM_ADD
             if not added:
                 return
             data.uFlags = 0x00000010  # NIF_INFO
             data.szInfo = message
             data.szInfoTitle = title
             data.dwInfoFlags = 0x00000001 | 0x00000010  # NIIF_INFO | NIIF_NOSOUND
-            shell32.Shell_NotifyIconW(0x00000001, ctypes.byref(data))  # NIM_MODIFY
-            timer_id = user32.SetTimer(hwnd, 1, 10_000, None)
-            if not timer_id:
-                time.sleep(10)
-                return
+            notify(1, ctypes.byref(data))  # NIM_MODIFY
+            deadline = time.monotonic() + 10
             msg = MSG()
-            while True:
-                result = user32.GetMessageW(ctypes.byref(msg), hwnd, 0, 0)
-                if result <= 0 or (msg.message == 0x0113 and msg.wParam == timer_id):  # WM_TIMER
-                    break
-                user32.TranslateMessage(ctypes.byref(msg))
-                user32.DispatchMessageW(ctypes.byref(msg))
+            while time.monotonic() < deadline and not self._closed.wait(0.2):
+                while peek(ctypes.byref(msg), hwnd, 0, 0, 1):
+                    dispatch(ctypes.byref(msg))
         except (AttributeError, OSError, TypeError, ValueError):
             logger.debug("Windows notification worker failed", exc_info=True)
         finally:
-            if hwnd and timer_id:
-                user32.KillTimer(hwnd, timer_id)
             if hwnd and added and data is not None:
-                shell32.Shell_NotifyIconW(0x00000002, ctypes.byref(data))  # NIM_DELETE
+                notify(2, ctypes.byref(data))  # NIM_DELETE
             if hwnd:
-                user32.DestroyWindow(hwnd)
-            if registered:
-                user32.UnregisterClassW(class_name, instance)
+                destroy(hwnd)
 
 
 class FrameWatchdog:

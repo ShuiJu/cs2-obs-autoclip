@@ -185,7 +185,7 @@ def test_powershell_custom_port_toml_identity_and_real_exit(tmp_path):
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     path.write_text(f"[gsi]\n  auth_token = 'local-fixture' # literal\nport = {port}\n"
-                    "[obs]\nport=1\n[output]\ntrim_mode='none'\n")
+                    "[obs]\nport=1\ncapture_only=true\n[output]\ntrim_mode='none'\n")
     app = DaemonControl(load_config(path), path)
     command = ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(launcher)]
     try:
