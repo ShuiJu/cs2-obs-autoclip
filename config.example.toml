@@ -14,7 +14,9 @@ capture_only = false                # Required for remote OBS. Save in OBS witho
 frozen_frame_sound = "default"      # "default" = bundled warning.mp3 (0 dB) | "steam" = Steam warning.wav (-6 dB)
 
 [rules]
-manual_save_key = "\\"               # CS2 foreground only. Backslash, F1-F24, A-Z, 0-9 or "" to disable.
+# CS2 foreground only. Letters, digits, F1-F24, punctuation, numpad or navigation keys.
+# Examples: "Alt+F10", "Ctrl+Shift+S", "Num0", "Num+", "Delete". Extra held modifiers are allowed.
+manual_save_key = "\\"               # Backslash by default. Set to "" to disable.
 ignore_warmup = true
 allowed_modes = ["competitive", "premier", "scrimcomp5v5", "wingman", "scrimcomp2v2", "casual"]
 min_round_kills = 3

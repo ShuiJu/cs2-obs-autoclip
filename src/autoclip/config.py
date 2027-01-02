@@ -10,7 +10,7 @@ from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 
 from .obs_config_reader import ObsSettings, read_obs_config
-from .round_hotkey import KEYS
+from .round_hotkey import parse_hotkey
 
 BUFFER_MARGIN_SEC = 3.0
 MIN_CS2_POLL_SEC = 0.5
@@ -55,8 +55,11 @@ class RulesConfig:
     manual_save_key: str = "\\"
 
     def __post_init__(self) -> None:
-        if self.manual_save_key.upper() not in KEYS:
-            raise ConfigError("rules.manual_save_key must be backslash, F1-F24, A-Z, 0-9 or empty")
+        try:
+            canonical = "+".join(parse_hotkey(self.manual_save_key))
+        except ValueError as error:
+            raise ConfigError(f"rules.manual_save_key: {error}") from error
+        object.__setattr__(self, "manual_save_key", canonical)
 
 
 @dataclass(frozen=True)

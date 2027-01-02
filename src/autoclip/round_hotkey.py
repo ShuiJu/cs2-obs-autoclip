@@ -1,4 +1,4 @@
-"""Listen for one key via a message-only Raw Input window. Legacy input stays enabled."""
+"""Parse manual shortcuts and listen via keyboard-only Raw Input with legacy input enabled."""
 
 from __future__ import annotations
 
@@ -15,8 +15,46 @@ from .cs2_detector import PROCESSENTRY32W, _TOOLHELP_FUNCTIONS
 from .win32 import bind
 
 logger = logging.getLogger(__name__)
-KEYS = {"\\": 0xDC, **{f"F{i}": 0x6F + i for i in range(1, 25)},
-        **{key: ord(key) for key in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"}, "": 0}
+KEYS = {
+    **{key: ord(key) for key in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"},
+    **{f"F{i}": 0x6F + i for i in range(1, 25)},
+    **{f"Num{i}": 0x60 + i for i in range(10)},
+    "Num*": 0x6A, "Num+": 0x6B, "Num-": 0x6D, "Num.": 0x6E, "Num/": 0x6F,
+    ";": 0xBA, "=": 0xBB, ",": 0xBC, "-": 0xBD, ".": 0xBE, "/": 0xBF,
+    "`": 0xC0, "[": 0xDB, "\\": 0xDC, "]": 0xDD, "'": 0xDE,
+    "Backspace": 0x08, "Tab": 0x09, "Enter": 0x0D, "Pause": 0x13, "CapsLock": 0x14,
+    "Space": 0x20, "PageUp": 0x21, "PageDown": 0x22, "End": 0x23, "Home": 0x24,
+    "Left": 0x25, "Up": 0x26, "Right": 0x27, "Down": 0x28,
+    "Insert": 0x2D, "Delete": 0x2E, "ScrollLock": 0x91,
+}
+MODIFIERS = ("Ctrl", "Alt", "Shift")
+_MODIFIER_VKS = {
+    0x11: "Ctrl", 0xA2: "Ctrl", 0xA3: "Ctrl",
+    0x12: "Alt", 0xA4: "Alt", 0xA5: "Alt",
+    0x10: "Shift", 0xA0: "Shift", 0xA1: "Shift",
+}
+VK_NAMES = {vk: name for name, vk in KEYS.items()} | _MODIFIER_VKS | {0x1B: "Escape"}
+_KEY_NAMES = {name.casefold(): name for name in KEYS}
+
+
+def parse_hotkey(binding: str) -> tuple[str, ...]:
+    """Return ordered modifiers and one key, or an empty tuple for a disabled binding."""
+    if binding == "":
+        return ()
+    rest = binding.strip().casefold()
+    modifiers = set()
+    # Consume only modifier prefixes so Num+ stays a single key.
+    while "+" in rest:
+        prefix, _, tail = rest.partition("+")
+        modifier = prefix.strip().capitalize()
+        if modifier not in MODIFIERS or modifier in modifiers:
+            break
+        modifiers.add(modifier)
+        rest = tail.strip()
+    key = _KEY_NAMES.get(rest)
+    if key is None:
+        raise ValueError("Expected one supported key with optional Ctrl, Alt or Shift")
+    return (*(name for name in MODIFIERS if name in modifiers), key)
 
 
 class _Device(ctypes.Structure):
@@ -55,7 +93,10 @@ def _is_cs2(pid: int) -> bool:
 
 class RoundHotkey:
     def __init__(self, key: str, pressed: Callable[[], None]):
-        self._vk = KEYS[key.upper()]
+        parts = parse_hotkey(key)
+        self._vk = KEYS[parts[-1]] if parts else 0
+        self._required = set(parts[:-1])
+        self._held: set[int] = set()
         self._pressed = pressed
         self._thread: threading.Thread | None = None
         self._ready = threading.Event()
@@ -63,10 +104,21 @@ class RoundHotkey:
         self._last = float("-inf")
 
     def _edge(self, vk: int, released: bool, foreground: Callable[[], bool]) -> bool:
+        if self._required and vk in _MODIFIER_VKS:
+            if released:
+                self._held.discard(vk)
+            else:
+                self._held.add(vk)
+            return False
         if not self._vk or vk != self._vk:
             return False
         repeat, self._down = self._down, not released
-        if released or repeat or time.monotonic() - self._last < 0.25 or not foreground():
+        if released or repeat or time.monotonic() - self._last < 0.25:
+            return False
+        # Walking and crouching must not disqualify a binding with fewer modifiers.
+        if self._required and not self._required.issubset(_MODIFIER_VKS[k] for k in self._held):
+            return False
+        if not foreground():
             return False
         self._last = time.monotonic()
         return True
@@ -125,9 +177,15 @@ class RoundHotkey:
                 if msg.message == 0x00FF:  # WM_INPUT
                     size = w.UINT(ctypes.sizeof(key))
                     count = read(msg.lParam, 0x10000003, ctypes.byref(key), ctypes.byref(size), ctypes.sizeof(_Header))
-                    if (count == ctypes.sizeof(key) and key.header.kind == 1
-                            and self._edge(key.vk, bool(key.flags & 1), foreground)):
-                        loop.call_soon_threadsafe(self._pressed)
+                    if count == ctypes.sizeof(key) and key.header.kind == 1:
+                        # Raw Input may use the same VK for both sides. Track their releases independently.
+                        vk = key.vk
+                        if vk == 0x10:
+                            vk = 0xA1 if key.make == 0x36 else 0xA0
+                        elif vk in (0x11, 0x12):
+                            vk = (0xA2 if vk == 0x11 else 0xA4) + bool(key.flags & 2)  # RI_KEY_E0
+                        if self._edge(vk, bool(key.flags & 1), foreground):
+                            loop.call_soon_threadsafe(self._pressed)
                 dispatch(ctypes.byref(msg))
         except (OSError, RuntimeError, AttributeError, ctypes.ArgumentError):
             logger.warning("Manual round key unavailable", exc_info=True)

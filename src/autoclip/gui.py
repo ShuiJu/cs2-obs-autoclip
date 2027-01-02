@@ -33,7 +33,7 @@ from .diagnostics import buffer_state, diagnose, gsi_activity
 from .instance_lock import InstanceLock
 from .obs_config_reader import ObsSettings, read_obs_config
 from .replay_sound import ensure_replay_sound
-from .round_hotkey import KEYS
+from .round_hotkey import KEYS, MODIFIERS, VK_NAMES, parse_hotkey
 from .steam_locator import find_cs2_cfg_dir, install_gsi
 from .tray import WindowsTray
 from .win32 import bind
@@ -731,6 +731,30 @@ def _pending_clip_text(status: Mapping[str, Any]) -> str:
     return f"准备无损剪辑 · 共 {pending} 段"
 
 
+_KEYSYMS = {
+    "Control_L": "Ctrl", "Control_R": "Ctrl", "Alt_L": "Alt", "Alt_R": "Alt",
+    "Shift_L": "Shift", "Shift_R": "Shift", "Escape": "Escape", "Return": "Enter",
+    "BackSpace": "Backspace", "space": "Space", "Prior": "PageUp", "Next": "PageDown",
+    "Caps_Lock": "CapsLock", "Scroll_Lock": "ScrollLock", "ISO_Left_Tab": "Tab",
+    "KP_Enter": "Enter", "KP_Multiply": "Num*", "KP_Add": "Num+", "KP_Subtract": "Num-",
+    "KP_Decimal": "Num.", "KP_Divide": "Num/", **{f"KP_{i}": f"Num{i}" for i in range(10)},
+    "backslash": "\\", "bar": "\\", "grave": "`", "asciitilde": "`", "minus": "-", "underscore": "-",
+    "equal": "=", "plus": "=", "bracketleft": "[", "braceleft": "[", "bracketright": "]", "braceright": "]",
+    "semicolon": ";", "colon": ";", "apostrophe": "'", "quotedbl": "'", "comma": ",", "less": ",",
+    "period": ".", "greater": ".", "slash": "/", "question": "/",
+}
+
+
+def _event_key(event: Any) -> str:
+    # Use the same VK as Raw Input even when Tk reports a shifted symbol or "??" under an IME.
+    if sys.platform == "win32" and (name := VK_NAMES.get(getattr(event, "keycode", 0))):
+        return name
+    symbol = event.keysym
+    if len(symbol) == 1:
+        symbol = symbol.upper()
+    return _KEYSYMS.get(symbol, symbol if symbol in KEYS else "")
+
+
 _MODE_NAMES = {
     "competitive": "竞技模式",
     "premier": "优先模式",
@@ -1020,6 +1044,65 @@ class AutoClipWindow:
             row=1, column=1, columnspan=2)
         self._show_dialog(dialog)
 
+    def _hotkey_field(self, dialog, initial: str):
+        binding = self.tk.StringVar(dialog, initial)
+        held: set[str] = set()
+        listening = False
+        # Tk uses a separate Alt mask on Windows. Ignore toggle bits such as Num Lock.
+        masks = {"Ctrl": 0x4, "Alt": 0x20000 if sys.platform == "win32" else 0x8, "Shift": 0x1}
+
+        def idle() -> None:
+            nonlocal listening
+            listening = False
+            parts = parse_hotkey(binding.get())
+            label = " + ".join("Num " + part[3:] if part.startswith("Num") else part for part in parts)
+            field.configure(text=label or "已禁用", style="Hotkey.TButton")
+
+        def listen() -> None:
+            nonlocal listening
+            held.clear()
+            listening = True
+            field.focus_set()
+            field.configure(text="请按下快捷键…（Esc 取消）", style="Listening.TButton")
+
+        def clear() -> None:
+            binding.set("")
+            idle()
+
+        def press(event):
+            name = _event_key(event)
+            if not listening:
+                # Auto-repeat of the captured key must not reopen the field or dismiss Preferences.
+                return "break" if name in held else None
+            if not name:
+                field.configure(text="不支持此键，请重试（Esc 取消）")
+            else:
+                held.add(name)
+                if name not in MODIFIERS:
+                    if name != "Escape":
+                        modifiers = [m for m in MODIFIERS if m in held or event.state & masks[m]]
+                        binding.set("+".join([*modifiers, name]))
+                    idle()
+            # Keep Escape, Tab and Space local to the recorder, ahead of the dialog and class bindings.
+            return "break"
+
+        def cancel(event) -> None:
+            if event.widget is not field or event.type == self.tk.EventType.FocusOut:
+                held.clear()
+                if listening:
+                    idle()
+
+        field = self.ttk.Button(dialog, name="hotkey", cursor="hand2", command=listen)
+        field.grid(row=4, column=1, sticky="ew")
+        field.bind("<KeyPress>", press)
+        field.bind("<KeyRelease>", lambda event: held.discard(_event_key(event)))
+        field.bind("<FocusOut>", cancel)
+        dialog.bind("<ButtonPress>", cancel, add="+")
+        self.ttk.Button(dialog, text="清除", style="Clear.TButton", cursor="hand2", command=clear).grid(
+            row=4, column=2, padx=(self.px(8), 0))
+        idle()
+        return binding
+
     def _preferences_dialog(self, startup: str) -> None:
         from tkinter import filedialog
 
@@ -1028,14 +1111,11 @@ class AutoClipWindow:
         dialog.resizable(False, False)
         modes = {"kills_window": "首杀前至末杀后", "smart": "智能剪辑", "full_round": "完整回合", "none": "完整回放"}
         sounds = {"default": "默认提示音", "steam": "Steam 警告音"}
-        keys = {"\\": r"\（反斜杠，默认）", "": "禁用"}
-        keys.update((key, key) for key in KEYS if key not in keys)
         rules, output = self.config.rules, self.config.output
         kills = tk.StringVar(dialog, str(rules.min_round_kills))
         wingman = tk.StringVar(dialog, str(rules.wingman_min_round_kills))
         mode = tk.StringVar(dialog, modes[output.trim_mode])
         sound = tk.StringVar(dialog, sounds[self.config.obs.frozen_frame_sound])
-        key = tk.StringVar(dialog, keys[rules.manual_save_key.upper()])
         folder = tk.StringVar(dialog, str(output.output_dir))
         delete = tk.BooleanVar(dialog, output.delete_raw_replay_after_trim)
         logon = tk.BooleanVar(dialog, startup == "enabled")
@@ -1047,9 +1127,10 @@ class AutoClipWindow:
         for i, variable in enumerate((kills, wingman)):
             ttk.Spinbox(dialog, from_=1, to=128, width=7, textvariable=variable, font=(_FONT, 10)).grid(
                 row=i, column=1, sticky="w")
-        for i, (choices, variable) in enumerate(((modes, mode), (sounds, sound), (keys, key)), start=2):
+        for i, (choices, variable) in enumerate(((modes, mode), (sounds, sound)), start=2):
             ttk.Combobox(dialog, values=list(choices.values()), state="readonly", textvariable=variable,
                          font=(_FONT, 10), cursor="hand2").grid(row=i, column=1, sticky="ew")
+        key = self._hotkey_field(dialog, rules.manual_save_key)
         ttk.Entry(dialog, textvariable=folder, width=34, font=(_FONT, 10)).grid(row=5, column=1, sticky="ew")
 
         def browse() -> None:
@@ -1083,7 +1164,7 @@ class AutoClipWindow:
                 return
             options = dict(kills=values[0], wingman=values[1], mode=next(k for k in modes if modes[k] == mode.get()),
                            frozen_frame_sound=next(k for k in sounds if sounds[k] == sound.get()),
-                           manual_save_key=next(k for k in keys if keys[k] == key.get()),
+                           manual_save_key=key.get(),
                            delete=delete.get(), folder=folder.get(), tray_icon=tray_icon.get())
             change = logon.get() if logon.get() != (startup == "enabled") else None
             dialog.destroy()
@@ -1138,6 +1219,9 @@ class AutoClipWindow:
             ("TButton", p.surface, p.primary, p.border, p.hover, p.selection),
             ("Flat.TButton", p.canvas, p.body, None, p.hover, p.selection),
             ("Menu.TButton", p.surface, p.primary, None, p.hover, p.selection),
+            ("Hotkey.TButton", p.canvas, p.primary, p.border, p.hover, p.selection),
+            ("Listening.TButton", p.canvas, p.amber, p.amber, p.canvas, p.canvas),
+            ("Clear.TButton", p.surface, p.secondary, None, p.hover, p.selection),
             ("Outline.TButton", p.canvas, p.body, p.border, p.hover, p.selection),
             ("Primary.TButton", p.primary, p.canvas, None, p.body, p.secondary),
             ("Danger.TButton", "#C63029", "#FFFFFF", None, "#D53932", "#A42621"),
@@ -1153,6 +1237,9 @@ class AutoClipWindow:
             style.map(name, background=colors, lightcolor=colors, darkcolor=colors, bordercolor=outline,
                       foreground=[("disabled", p.muted)])
         style.configure("Menu.TButton", anchor="w", padding=(px(12), px(7)))
+        for name in ("Hotkey.TButton", "Listening.TButton"):
+            style.configure(name, anchor="w", font=(_FONT, 10), padding=(px(8), px(5)))
+        style.map("Listening.TButton", bordercolor=[("!disabled", p.amber)])
         style.configure("Compact.TButton", padding=0)
         for name in ("Primary.TButton", "Danger.TButton"):
             style.configure(name, font=(_FONT, 9, "bold"), padding=(px(14), px(6)))

@@ -23,6 +23,7 @@ from autoclip.gui import (
     format_save_reason,
     format_saved_time,
     read_jsonl_incremental,
+    _event_key,
     _pending_clip_text,
 )
 
@@ -370,19 +371,21 @@ def test_real_window_states_geometry_selection_and_cleanup(tmp_path, monkeypatch
         assert len(checks) == 3 and checks[-1].cget("text") == "启用系统托盘图标（关闭窗口时最小化到托盘）"
         assert checks[-1].instate(["!selected"])
         checks[-1].invoke()
-        mode, sound, key = [child for child in children if isinstance(child, window.ttk.Combobox)]
-        assert key.instate(["readonly"]) and key.get().startswith("\\")
-        assert "禁用" in key.cget("values") and "F8" in key.cget("values")
+        mode, sound = [child for child in children if isinstance(child, window.ttk.Combobox)]
+        key = preferences.children["hotkey"]
+        assert key.cget("text") == "\\"
         assert sound.instate(["readonly"]) and sound.get() == "默认提示音"
         assert tuple(sound.cget("values")) == ("默认提示音", "Steam 警告音")
         assert (sound.winfo_x(), sound.winfo_width()) == (mode.winfo_x(), mode.winfo_width())
         field = window.ttk.Style(window.root).lookup("TCombobox", "fieldbackground", ("readonly",))
         assert field == "#0F0F10"
-        for combo in (mode, sound, key):
+        for combo in (mode, sound):
             popdown = window.root.tk.call("ttk::combobox::PopdownWindow", str(combo))
             assert str(window.root.tk.call(f"{popdown}.f.l", "cget", "-background")) == field
         sound.current(1)
-        key.set("禁用")
+        next(child for child in children if isinstance(child, window.ttk.Button)
+             and child.cget("text") == "清除").invoke()
+        assert key.cget("text") == "已禁用"
         with patch.object(window, "_operation") as operation:
             next(child for child in children if isinstance(child, window.ttk.Button)
                  and child.cget("text") == "保存").invoke()
@@ -445,6 +448,77 @@ def _run_until(root, condition):
     root.mainloop()
     root.after_cancel(timeout)
     assert condition()
+
+
+def test_hotkey_recorder_uses_windows_vk_before_ime_or_shifted_keysyms(monkeypatch):
+    monkeypatch.setattr("autoclip.gui.sys", SimpleNamespace(platform="win32"))
+    assert _event_key(SimpleNamespace(keycode=0xDC, keysym="bar")) == "\\"
+    assert _event_key(SimpleNamespace(keycode=0xBE, keysym="??")) == "."
+    assert _event_key(SimpleNamespace(keycode=0x60, keysym="0")) == "Num0"
+    assert _event_key(SimpleNamespace(keycode=0, keysym="KP_Add")) == "Num+"
+
+
+@pytest.mark.skipif(os.name != "nt" and not os.environ.get("DISPLAY"), reason="Tk display unavailable")
+def test_hotkey_recorder_captures_cancels_and_saves_only_on_confirmation(tmp_path, monkeypatch):
+    path = tmp_path / "config.toml"
+    path.write_text('[rules]\nmanual_save_key="F8"\n[ui]\ntheme="light"')
+    monkeypatch.setattr(DaemonController, "_poll", lambda self: None)
+    window = AutoClipWindow(load_config(path), path)
+    root = window.root
+    try:
+        root.update()
+        window._preferences_dialog("missing")
+        dialog = root.grab_current()
+        dialog.focus_force()
+        field = dialog.children["hotkey"]
+        assert field.cget("text") == "F8"
+
+        def listen():
+            field.invoke()
+            root.update()
+            assert field.focus_get() == field and "Esc" in field.cget("text")
+
+        listen()
+        if os.name == "nt":
+            field.event_generate("<KeyPress>", keycode=0x60)
+            assert field.cget("text") == "Num 0"
+        else:
+            field.event_generate("<KeyPress-F9>")
+            assert field.cget("text") == "F9"
+        listen()
+        field.event_generate("<KeyPress-Alt_L>")
+        assert "Esc" in field.cget("text")
+        field.event_generate("<KeyPress-F10>")
+        field.event_generate("<KeyRelease-Alt_L>")
+        assert field.cget("text") == "Alt + F10"
+        listen()
+        field.event_generate("<Escape>")
+        field.event_generate("<Escape>")  # held key auto-repeat
+        field.event_generate("<KeyRelease-Escape>")
+        assert dialog.winfo_exists() and field.cget("text") == "Alt + F10"
+        listen()
+        dialog.focus_set()
+        root.update()
+        assert field.cget("text") == "Alt + F10"
+        listen()
+        dialog.event_generate("<ButtonPress-1>", x=3, y=3)
+        assert field.cget("text") == "Alt + F10"
+        for symbol, expected in [("Delete", "Delete"), ("BackSpace", "Backspace"), ("Tab", "Tab")]:
+            listen()
+            field.event_generate(f"<KeyPress-{symbol}>")
+            assert field.cget("text") == expected
+        listen()
+        field.event_generate("<Control-Shift-KeyPress-S>")
+        assert field.cget("text") == "Ctrl + Shift + S"
+        assert load_config(path).rules.manual_save_key == window.config.rules.manual_save_key == "F8"
+        with patch.object(window, "_notice"):
+            next(child for child in dialog.winfo_children() if isinstance(child, window.ttk.Button)
+                 and child.cget("text") == "保存").invoke()
+            _run_until(root, lambda: window._operations == 0)
+        assert load_config(path).rules.manual_save_key == window.config.rules.manual_save_key == "Ctrl+Shift+S"
+    finally:
+        window.close()
+        root.mainloop()
 
 
 @pytest.mark.skipif(os.name != "nt" and not os.environ.get("DISPLAY"), reason="Tk display unavailable")
