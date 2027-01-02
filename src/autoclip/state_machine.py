@@ -89,13 +89,17 @@ def _canonical_mode(mode: str) -> str:
     return _MODE_ALIASES.get(mode, mode)
 
 
+def _allowed(ctx: RoundContext, rules: RulesConfig) -> bool:
+    canonical = _canonical_mode(ctx.map_mode)
+    return (not (rules.ignore_warmup and ctx.map_phase == "warmup")
+            and (not rules.allowed_modes or ctx.map_mode in rules.allowed_modes or canonical in rules.allowed_modes))
+
+
 def matching_reasons(ctx: RoundContext, rules: RulesConfig) -> list[str]:
     """Evaluate bounded aggregates only. Reservation state is independent."""
-    canonical = _canonical_mode(ctx.map_mode)
-    if ((rules.ignore_warmup and ctx.map_phase == "warmup")
-            or (rules.allowed_modes and ctx.map_mode not in rules.allowed_modes
-                and canonical not in rules.allowed_modes)):
+    if not _allowed(ctx, rules):
         return []
+    canonical = _canonical_mode(ctx.map_mode)
     reasons = []
     threshold = rules.wingman_min_round_kills if canonical == "wingman" else rules.min_round_kills
     if ctx.own_kills >= threshold:
@@ -196,6 +200,8 @@ class RoundStateMachine:
         self._mode = trim_mode
         self._buffer = obs.replay_buffer_seconds
         self._ctx: RoundContext | None = None
+        self._manual = False
+        self._in_menu = False
         self._phase = ""
         self._map_name = ""
         self._map_mode = ""
@@ -268,6 +274,7 @@ class RoundStateMachine:
         player_id = _string(player.get("steamid"))
         self.observation = (Observation.UNKNOWN if not provider_id or not player_id else
                             Observation.OWN if provider_id == player_id else Observation.OTHER)
+        self._in_menu = player.get("activity") == "menu" or (not map_state and not round_state)
         if (player.get("activity") == "menu"
                 or _string(player.get("team")).casefold() in {"spectator", "spectators", "spec"}):
             self.observation = Observation.OTHER
@@ -349,11 +356,36 @@ class RoundStateMachine:
             if not (mode_changed or ctx.own_kills != old_kills or phase == "over"):
                 return decision
             ctx.rule_reasons = matching_reasons(ctx, self._rules)
+            if self._manual and ctx.own_kills >= 1 and _allowed(ctx, self._rules):
+                ctx.rule_reasons.append("manual")
             if not ctx.rule_reasons:
                 return decision
+        return self._arm(ctx, now, previous_phase, decision)
+
+    def mark_manual(self) -> tuple[bool, SaveDecision | None]:
+        """Accept once per round. A zero-kill mark alone never arms a timer."""
+        ctx = self._ctx
+        now = self._clock()
+        if (ctx is None or self._manual or self._in_menu
+                or self._phase not in {"live", "over"} or not _allowed(ctx, self._rules)
+                or (self._save_deadline is not None and now >= self._save_deadline)
+                or (self._phase == "over" and not ctx.own_kills)
+                or (not ctx.own_kills and self.observation != Observation.OWN)):
+            return False, None
+        self._manual = True
+        if not ctx.own_kills:
+            return True, None
+        ctx.rule_reasons.append("manual")
+        if self._save_deadline is not None:
+            return True, None  # A pending auto-save already owns the round tail.
+        return True, self._arm(ctx, now, self._phase, None)
+
+    def _arm(self, ctx: RoundContext, now: float, previous_phase: str,
+             decision: SaveDecision | None) -> SaveDecision | None:
+        assert self._first_kill_at is not None
         # Arm once on qualification, even if this packet also closed the last
         # round. A tail or boundary may bring the same reservation forward.
-        if self.protection is None or (self._mode == "smart" and old_kills != ctx.own_kills
+        if self.protection is None or (self._mode == "smart"
                                        and self._expires(ctx, self._first_kill_at) < self.protection.expires_at):
             expires = self._expires(ctx, self._first_kill_at)
             self.protection = SaveDecision(ctx, max(0.0, expires - BUFFER_MARGIN_SEC - now),
@@ -362,7 +394,10 @@ class RoundStateMachine:
             return decision
         if now >= self.protection.expires_at - BUFFER_MARGIN_SEC:
             return self._reserve(ctx, now, 0.0, "buffer_overflow")
-        if phase == "over":
+        if self._phase == "over":
+            if self._manual and previous_phase == "over" and ctx.round_ended_at is not None:
+                delay = max(0.0, ctx.round_ended_at + self._timing.post_round_tail_sec - now)
+                return self._reserve(ctx, now, delay, "round_end")
             if previous_phase == "live":
                 return self._reserve(ctx, now, self._timing.post_round_tail_sec, "round_end")
             return self._reserve(ctx, now, self._timing.exit_frag_tail_sec, "exit_frag")
@@ -390,6 +425,7 @@ class RoundStateMachine:
     def _begin_round(self, number: int) -> RoundContext:
         ctx = RoundContext(round_num=number)
         self._ctx = ctx
+        self._manual = False
         self._save_deadline = None
         self.protection = None
         self._first_kill_at = None
@@ -428,6 +464,11 @@ class RoundStateMachine:
     def seal(self, decision: SaveDecision) -> bool:
         """Detach the queued snapshot. Live play can continue after early capture."""
         ctx = decision.ctx
+        if "manual" in ctx.rule_reasons:
+            # The manual mark may have qualified the round before an automatic rule.
+            for reason in matching_reasons(ctx, self._rules):
+                if reason not in ctx.rule_reasons:
+                    ctx.rule_reasons.append(reason)
         # A late exit frag can invalidate a previously perfect round. Other
         # qualification evidence remains historical even if more kills arrive.
         if "perfect_headshot_round" in ctx.rule_reasons and ctx.own_kills != ctx.own_hs_kills:

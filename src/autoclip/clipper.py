@@ -14,7 +14,7 @@ import stat
 import tempfile
 import time
 from contextlib import contextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Callable, ParamSpec, TypeVar
@@ -23,7 +23,7 @@ from .config import AppConfig, OutputConfig
 from .cs2_detector import ProcessDetector, ProcessState, default_process_detector
 from .instance_lock import InstanceLock
 from .pending_store import PendingClip, PendingStore, ReplayIdentity, _sync_directory
-from .replay_files import delete_verified, move_new, pinned
+from .replay_files import delete_verified, move_new, pinned, save_time_ns, stamp_replay
 from .state_machine import RoundContext, action_end, approach_lead
 
 if os.name == "nt":
@@ -290,6 +290,12 @@ def _publish(job: PendingClip, store: PendingStore | None, temp: Path,
     # Persist the intended name and file object before committing. An unrelated
     # winner of a name race will have a different identity, including on restart.
     assert job.identity is not None
+    # The durable publication checkpoint includes mtime. Stamp the validated
+    # private file before recording that identity, never the OBS source.
+    identity.verify(temp)
+    stamp_replay(temp, save_time_ns(job.saved_at_wall))
+    # Only the timestamp may change. Do not adopt a substituted file's identity.
+    identity = replace(identity, mtime_ns=temp.lstat().st_mtime_ns)
     output_dir = temp.parent.parent
     index = 0
     while True:
@@ -472,7 +478,8 @@ class Clipper:
                     await _disk(_append_metadata, target, job, window, media)
                 if (window is not None and not media.partial and output.delete_raw_replay_after_trim
                         and job.owned and job.generation == job.record_id and self.config.obs.host == "127.0.0.1"):
-                    await _disk(self._cleanup, job, target, identity)
+                    assert job.target_identity is not None
+                    await _disk(self._cleanup, job, target, job.target_identity)
                 return target
             finally:
                 if scratch is not None:

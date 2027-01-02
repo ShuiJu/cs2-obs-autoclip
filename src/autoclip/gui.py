@@ -30,6 +30,8 @@ from .daemon_control import Daemon, DaemonControl, task_state
 from .diagnostics import buffer_state, diagnose, gsi_activity
 from .instance_lock import InstanceLock
 from .obs_config_reader import ObsSettings, read_obs_config
+from .replay_sound import ensure_replay_sound
+from .round_hotkey import KEYS
 from .steam_locator import find_cs2_cfg_dir, install_gsi
 
 
@@ -221,6 +223,8 @@ def format_save_reason(record: Mapping[str, Any], rules: object | None = None) -
         else:
             labels.append(f"{headshots} 爆头")
 
+    if "manual" in reasons:
+        labels.insert(0, "手工现包")
     trigger = _reason_key(record.get("trigger_reason") or "")
     if trigger == "exit_frag":
         labels.append("残局补枪")
@@ -466,6 +470,12 @@ class _Worker(threading.Thread, DaemonControl):
                 error = str(exc)
             except Exception:
                 error = "精简失败，已保留原高光。请检查磁盘空间、文件占用和剪辑工具。"
+            else:
+                if sys.platform == "win32":
+                    try:
+                        _reveal_file(config.output.output_dir / filename)
+                    except OSError:
+                        error = "已精简高光，但无法在资源管理器中定位文件。"
             self.command(("edited", error))
 
         # Encoding must not block service controls or the visible status poll.
@@ -521,6 +531,9 @@ class _Worker(threading.Thread, DaemonControl):
             self._editor.join()
 
     def _dispatch(self, command: Any) -> None:
+        if command in ("setup", "replay-sound"):
+            if note := ensure_replay_sound(self.config.obs):
+                self._emit("sound-note", note)
         if command == "start":
             self._start()
         elif command == "stop":
@@ -600,7 +613,7 @@ class _Worker(threading.Thread, DaemonControl):
                 if action == "open-clip":
                     _open_path(path)
                 elif sys.platform == "win32":
-                    subprocess.Popen(["explorer.exe", f"/select,{os.path.normpath(path)}"])
+                    _reveal_file(path)
                 else:
                     _open_path(path.parent)
 
@@ -619,6 +632,11 @@ class _Worker(threading.Thread, DaemonControl):
 
 
 DaemonController = _Worker
+
+
+def _reveal_file(path: Path) -> None:
+    # ShellExecute returns without waiting for Explorer. SW_SHOWNOACTIVATE.
+    os.startfile("explorer.exe", arguments=f'/select,"{path.absolute()}"', show_cmd=4)
 
 
 def _open_path(path: Path) -> None:
@@ -961,34 +979,38 @@ class AutoClipWindow:
         dialog.resizable(False, False)
         modes = {"kills_window": "首杀前至末杀后", "smart": "智能剪辑", "full_round": "完整回合", "none": "完整回放"}
         sounds = {"default": "默认提示音", "steam": "Steam 警告音"}
+        keys = {"\\": r"\（反斜杠，默认）", "": "禁用"}
+        keys.update((key, key) for key in KEYS if key not in keys)
         rules, output = self.config.rules, self.config.output
         kills = tk.StringVar(dialog, str(rules.min_round_kills))
         wingman = tk.StringVar(dialog, str(rules.wingman_min_round_kills))
         mode = tk.StringVar(dialog, modes[output.trim_mode])
         sound = tk.StringVar(dialog, sounds[self.config.obs.frozen_frame_sound])
+        key = tk.StringVar(dialog, keys[rules.manual_save_key.upper()])
         folder = tk.StringVar(dialog, str(output.output_dir))
         delete = tk.BooleanVar(dialog, output.delete_raw_replay_after_trim)
         logon = tk.BooleanVar(dialog, startup == "enabled")
         px = self.px
-        for i, label in enumerate(("普通模式击杀门槛", "搭档模式击杀门槛", "剪辑方式", "画面冻结提示音", "高光保存目录")):
+        for i, label in enumerate(("普通模式击杀门槛", "搭档模式击杀门槛", "剪辑方式", "画面冻结提示音",
+                                   "手工现包快捷键", "高光保存目录")):
             ttk.Label(dialog, text=label).grid(row=i, column=0, sticky="w", padx=(0, px(24)), pady=px(12))
         for i, variable in enumerate((kills, wingman)):
             ttk.Spinbox(dialog, from_=1, to=128, width=7, textvariable=variable, font=(_FONT, 10)).grid(
                 row=i, column=1, sticky="w")
-        for i, (choices, variable) in enumerate(((modes, mode), (sounds, sound)), start=2):
+        for i, (choices, variable) in enumerate(((modes, mode), (sounds, sound), (keys, key)), start=2):
             ttk.Combobox(dialog, values=list(choices.values()), state="readonly", textvariable=variable,
                          font=(_FONT, 10), cursor="hand2").grid(row=i, column=1, sticky="ew")
-        ttk.Entry(dialog, textvariable=folder, width=34, font=(_FONT, 10)).grid(row=4, column=1, sticky="ew")
+        ttk.Entry(dialog, textvariable=folder, width=34, font=(_FONT, 10)).grid(row=5, column=1, sticky="ew")
 
         def browse() -> None:
             selected = filedialog.askdirectory(parent=dialog, title="选择高光保存目录", initialdir=folder.get())
             if selected:
                 folder.set(selected)
 
-        ttk.Button(dialog, text="浏览…", command=browse).grid(row=4, column=2, padx=(px(8), 0))
-        tk.Frame(dialog, bg=_BORDER, height=1).grid(row=5, column=0, columnspan=3, sticky="ew", pady=px(12))
+        ttk.Button(dialog, text="浏览…", command=browse).grid(row=5, column=2, padx=(px(8), 0))
+        tk.Frame(dialog, bg=_BORDER, height=1).grid(row=6, column=0, columnspan=3, sticky="ew", pady=px(12))
         for i, (label, variable) in enumerate((("剪辑并验证成功后删除 OBS 原片", delete),
-                                               ("登录 Windows 时自动启动后台服务", logon)), start=6):
+                                               ("登录 Windows 时自动启动后台服务", logon)), start=7):
             check = ttk.Checkbutton(dialog, text=label, variable=variable, cursor="hand2")
             check.grid(row=i, column=0, columnspan=3, sticky="w", pady=px(4))
         if startup not in {"missing", "disabled", "enabled"}:
@@ -1002,17 +1024,18 @@ class AutoClipWindow:
                     raise ValueError
             except ValueError:
                 error.configure(text="请填写正整数击杀门槛和高光保存目录。")
-                error.grid(row=8, column=0, columnspan=3, sticky="w", pady=px(5))
+                error.grid(row=9, column=0, columnspan=3, sticky="w", pady=px(5))
                 return
             options = dict(kills=values[0], wingman=values[1], mode=next(k for k in modes if modes[k] == mode.get()),
                            frozen_frame_sound=next(k for k in sounds if sounds[k] == sound.get()),
+                           manual_save_key=next(k for k in keys if keys[k] == key.get()),
                            delete=delete.get(), folder=folder.get())
             change = logon.get() if logon.get() != (startup == "enabled") else None
             dialog.destroy()
             self._operation(("save-preferences", (options, change)))
 
-        ttk.Button(dialog, text="取消", command=dialog.destroy).grid(row=9, column=1, sticky="e", pady=(px(16), 0))
-        ttk.Button(dialog, text="保存", style="Primary.TButton", command=save).grid(row=9, column=2, pady=(px(16), 0))
+        ttk.Button(dialog, text="取消", command=dialog.destroy).grid(row=10, column=1, sticky="e", pady=(px(16), 0))
+        ttk.Button(dialog, text="保存", style="Primary.TButton", command=save).grid(row=10, column=2, pady=(px(16), 0))
         self._show_dialog(dialog)
 
     def _styles(self) -> None:
@@ -1307,6 +1330,9 @@ class AutoClipWindow:
                 elif kind == "config":
                     self.config = value
                     self._last_json_state = None
+                elif kind == "sound-note":
+                    self._error = value
+                    self._update_controls()
                 elif kind == "message":
                     self._error = f"操作失败  ·  {value[1]}"
                     self._update_controls()
@@ -1538,4 +1564,6 @@ def run_gui(config_path: Path = Path("config.toml"), *, show_setup: bool = False
     window = AutoClipWindow(config, config_path)
     if first_run or show_setup:
         window.root.after_idle(window._setup_machine)
+    else:
+        window.worker.command("replay-sound")
     return window.run()

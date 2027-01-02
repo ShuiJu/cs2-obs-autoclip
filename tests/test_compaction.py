@@ -1,4 +1,5 @@
 import asyncio
+from datetime import datetime
 from dataclasses import replace
 import json
 import os
@@ -61,6 +62,27 @@ def test_game_relaunch_interrupts_encode_without_publishing(tmp_path, monkeypatc
         asyncio.run(asyncio.wait_for(compact_highlight(config, RECORD, detector=detector), timeout=3))
     assert killed.is_set() and source.read_bytes() == b"original"
     assert json.loads(index.read_text()) == RECORD and not list(tmp_path.glob(".compact_*"))
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_compact_commit_preserves_replay_save_time(tmp_path, legacy):
+    source = tmp_path / RECORD["filename"]
+    source.write_bytes(b"original")
+    temp = tmp_path / "temp.mp4"
+    temp.write_bytes(b"new")
+    record = dict(RECORD)
+    expected = 1_700_000_000_000_000_000
+    os.utime(source, ns=(expected, expected))
+    if not legacy:
+        record["saved_at_iso"] = "2025-04-05T01:02:03.123456-06:00"
+        expected = int(datetime.fromisoformat(record["saved_at_iso"]).timestamp()) * 1_000_000_000 + 123456000
+    (tmp_path / "highlights.jsonl").write_text(json.dumps(record))
+    _commit(source, ReplayIdentity.read(source), temp, record, dict(record, compacted=True))
+    stat = source.stat()
+    assert stat.st_atime_ns == stat.st_mtime_ns == expected
+    if os.name == "nt":
+        assert getattr(stat, "st_birthtime_ns", stat.st_ctime_ns) == expected
+    assert source.read_bytes() == b"new"
 
 
 def test_failed_metadata_replace_rolls_back_video(tmp_path, monkeypatch):

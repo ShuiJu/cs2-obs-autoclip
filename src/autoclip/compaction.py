@@ -13,6 +13,7 @@ from .clipper import Clipper, MediaError, _disk, _require_exit, metadata_writer,
 from .config import AppConfig, TimingConfig
 from .cs2_detector import ProcessDetector
 from .pending_store import ReplayIdentity
+from .replay_files import save_time_ns, stamp_replay
 
 
 def dead_gaps(record: dict, timing: TimingConfig) -> list[tuple[float, float]]:
@@ -53,6 +54,10 @@ def _commit(source: Path, identity: ReplayIdentity, temp: Path, record: dict, up
     index = source.with_name("highlights.jsonl")
     staged = temp.with_name("index.tmp")
     backup = temp.with_name("original.bak")
+    try:
+        stamp = save_time_ns(record.get("saved_at_iso") or record.get("saved_at_wall"))
+    except (ValueError, TypeError, OverflowError, OSError):
+        stamp = identity.mtime_ns
     with metadata_writer(index):
         # Re-read after encoding so concurrent daemon appends survive.
         found = False
@@ -80,6 +85,7 @@ def _commit(source: Path, identity: ReplayIdentity, temp: Path, record: dict, up
         identity.verify(source)
         os.replace(temp, source)
         try:
+            stamp_replay(source, stamp)
             os.replace(staged, index)
         except BaseException:
             os.replace(backup, source)

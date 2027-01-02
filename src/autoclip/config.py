@@ -10,6 +10,7 @@ from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 
 from .obs_config_reader import ObsSettings, read_obs_config
+from .round_hotkey import KEYS
 
 BUFFER_MARGIN_SEC = 3.0
 MIN_CS2_POLL_SEC = 0.5
@@ -51,6 +52,11 @@ class RulesConfig:
     perfect_headshot_min_kills: int = 0
     awp_min_kills: int = 0
     save_post_death_kill: bool = False
+    manual_save_key: str = "\\"
+
+    def __post_init__(self) -> None:
+        if self.manual_save_key.upper() not in KEYS:
+            raise ConfigError("rules.manual_save_key must be backslash, F1-F24, A-Z, 0-9 or empty")
 
 
 @dataclass(frozen=True)
@@ -244,7 +250,7 @@ def write_config(path: Path, config: AppConfig) -> None:
 
 
 def save_preferences(path: Path, *, kills: int, wingman: int, mode: str, delete: bool, folder: str,
-                     frozen_frame_sound: str | None = None) -> AppConfig:
+                     frozen_frame_sound: str | None = None, manual_save_key: str | None = None) -> AppConfig:
     """Apply just the editable fields to the latest disk copy, never runtime secrets."""
     disk = _load(path)
     if min(kills, wingman) < 1 or mode not in {"none", "full_round", "kills_window", "smart"}:
@@ -255,6 +261,8 @@ def save_preferences(path: Path, *, kills: int, wingman: int, mode: str, delete:
     if destination.exists() and not destination.is_dir():
         raise ConfigError("保存路径必须是文件夹。")
     rules = replace(disk.rules, min_round_kills=kills, wingman_min_round_kills=wingman)
+    if manual_save_key is not None:
+        rules = replace(rules, manual_save_key=manual_save_key)
     output = replace(disk.output, trim_mode=mode, delete_raw_replay_after_trim=delete, output_dir=destination)
     obs = disk.obs if frozen_frame_sound is None else replace(disk.obs, frozen_frame_sound=frozen_frame_sound)
     write_config(path, replace(disk, rules=rules, output=output, obs=obs))

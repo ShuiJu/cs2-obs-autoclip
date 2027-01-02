@@ -35,6 +35,77 @@ def snapshot(phase, kills=0, hs=0, *, completed=0, name="de_mirage", mode="compe
     }
 
 
+def test_manual_zero_kills_never_arm_or_leak_to_next_round():
+    _, fsm = machine()
+    assert fsm.mark_manual() == (False, None)
+    fsm.ingest(snapshot("live"))
+    assert fsm.mark_manual() == (True, None) and fsm.protection is None
+    assert fsm.mark_manual() == (False, None)
+    assert fsm.ingest(snapshot("over", completed=1)) is None
+    assert fsm.ingest(snapshot("freezetime", completed=1)) is None
+    fsm.ingest(snapshot("live", 1, completed=1))
+    assert fsm.protection is None and fsm.ingest(snapshot("over", 1, completed=2)) is None
+
+
+@pytest.mark.parametrize("mark", ["early", "after_kill", "over"])
+def test_manual_one_kill_uses_same_trim_timing_and_single_reservation(mark):
+    clock, fsm = machine()
+    fsm.ingest(snapshot("live"))
+    if mark == "early":
+        assert fsm.mark_manual() == (True, None)
+    clock.now = 10
+    fsm.ingest(snapshot("live", 1, 1))
+    if mark == "after_kill":
+        assert fsm.mark_manual() == (True, None)
+    if mark != "over":
+        assert fsm.protection.reason == "buffer_overflow" and fsm.protection.earliest_at == 10
+    clock.now = 20
+    decision = fsm.ingest(snapshot("over", 1, 1, completed=1))
+    if mark == "over":
+        assert decision is None
+        clock.now = 21
+        accepted, decision = fsm.mark_manual()
+        assert accepted and decision.delay == 1.5
+    assert decision.reason == "round_end" and decision.ctx.kill_timestamps == [10]
+    assert decision.ctx.rule_reasons == ["manual"] and fsm.protection is None
+    assert fsm.seal(decision)
+    assert fsm.mark_manual() == (False, None)
+    assert fsm.ingest(snapshot("freezetime", completed=1)) is None
+
+
+@pytest.mark.parametrize("phase", ["live", "over"])
+def test_manual_and_automatic_rules_merge_once(phase):
+    clock, fsm = machine()
+    fsm.ingest(snapshot("live"))
+    if phase == "live":
+        assert fsm.mark_manual() == (True, None)
+    clock.now = 1
+    fsm.ingest(snapshot("live", 1))
+    clock.now = 5
+    fsm.ingest(snapshot("live", 5))
+    decision = fsm.ingest(snapshot("over", 5, completed=1))
+    if phase == "over":
+        assert fsm.mark_manual() == (True, None)
+    assert fsm.seal(decision) and set(decision.ctx.rule_reasons) == {"manual", "multi_kill"}
+    assert "ACE" in decision.ctx.special_tags and fsm.protection is None
+    assert fsm.ingest(snapshot("over", 5, completed=1)) is None
+    assert fsm.mark_manual() == (False, None)
+
+
+def test_manual_ignores_excluded_mode_warmup_and_menu_but_keeps_own_spectated_kill():
+    for kwargs in ({"mode": "deathmatch"}, {"map_phase": "warmup"}):
+        _, fsm = machine()
+        fsm.ingest(snapshot("live", 1, **kwargs))
+        assert fsm.mark_manual() == (False, None)
+    _, fsm = machine()
+    fsm.ingest(snapshot("live", 1))
+    fsm.ingest({"player": {"activity": "menu"}})
+    assert fsm.mark_manual() == (False, None)
+    fsm.ingest(snapshot("live", 5, player="teammate"))
+    assert fsm.mark_manual() == (True, None)
+    assert fsm.protection.ctx.own_kills == 1
+
+
 @pytest.mark.parametrize("kills", [1, 2, 3, 4, 5, 6])
 def test_normal_round_end_and_completed_counter_increment(kills):
     clock, fsm = machine()

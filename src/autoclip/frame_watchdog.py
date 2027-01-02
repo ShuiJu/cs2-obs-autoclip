@@ -185,6 +185,7 @@ class WindowsAudioAlert:
         self._worker: threading.Thread | None = None
         self._purge: threading.Thread | None = None
         self._fault_worker: threading.Thread | None = None
+        self._ding: threading.Thread | None = None
         self._closed = False
         self._cancel = threading.Event()
         self._wav_playing = False
@@ -205,6 +206,29 @@ class WindowsAudioAlert:
             return False
         return True
 
+    def confirm_mark(self) -> None:
+        if self._closed or os.name != "nt" or (self._ding and self._ding.is_alive()):
+            return
+        worker = threading.Thread(target=self._play_ding, name="autoclip-round-ding")
+        try:
+            worker.start()
+            self._ding = worker
+        except (OSError, RuntimeError):
+            logger.debug("Cannot start confirmation sound", exc_info=True)
+
+    def _play_ding(self) -> None:
+        # A separate waveaudio device cannot cancel a PlaySound WAV or the MP3.
+        path = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "Media" / "Windows Ding.wav"
+        alias = f"ding{id(self)}"
+        try:
+            _mci(f'open "{path}" type waveaudio alias {alias}')
+            try:
+                _mci(f"play {alias} wait")
+            finally:
+                _mci(f"close {alias}")
+        except (AttributeError, OSError):
+            logger.debug("Round confirmation sound unavailable", exc_info=True)
+
     async def play_fault(self) -> None:
         # PlaySound(None) stops *any* WAV in this process. Serialize cancellation
         # and reuse the single configured player for both watchdogs.
@@ -224,6 +248,8 @@ class WindowsAudioAlert:
         self._fault_worker = None
         self.stop()
         await self._join()
+        if self._ding is not None:
+            await asyncio.to_thread(self._ding.join)
 
     def _play_worker(self) -> None:
         if self._sound == "default":

@@ -49,6 +49,7 @@ def test_format_saved_time_prefers_iso_filename_mtime_epoch_and_rejects_monotoni
 
 
 def test_format_save_reason_is_chinese_and_reconstructs_all_requested_rules():
+    assert format_save_reason({"own_kills": 1, "own_hs_kills": 1, "rule_reasons": ["manual"]}) == "手工现包 · 1 杀高光（1 爆头）"
     assert format_save_reason({"own_kills": 5, "own_hs_kills": 3}, RulesConfig()) == "五杀（3 爆头）"
     assert "ACE" in format_save_reason({"own_kills": 5, "map_mode": "competitive"})
     assert "ACE" not in format_save_reason({"own_kills": 5, "map_mode": "casual"})
@@ -214,6 +215,7 @@ def test_worker_survives_missing_folder_and_runs_setup_off_tk(tmp_path):
     with (
         patch("autoclip.gui.find_cs2_cfg_dir", side_effect=threading.current_thread),
         patch("autoclip.gui.read_obs_config", return_value=ObsSettings()),
+        patch("autoclip.gui.ensure_replay_sound", return_value="") as check_sound,
     ):
         worker.start()
         try:
@@ -222,6 +224,7 @@ def test_worker_survives_missing_folder_and_runs_setup_off_tk(tmp_path):
             assert worker.events.get(timeout=2)[0] == "message"
             kind, value = worker.events.get(timeout=2)
             assert kind == "proposal" and value[2] is worker
+            check_sound.assert_called_once_with(worker.config.obs)
             assert worker.is_alive()
         finally:
             worker.close()
@@ -361,21 +364,25 @@ def test_real_window_states_geometry_selection_and_cleanup(tmp_path, monkeypatch
         children = preferences.winfo_children()
         assert sum(isinstance(child, window.ttk.Spinbox) for child in children) == 2
         assert sum(isinstance(child, window.ttk.Checkbutton) for child in children) == 2
-        mode, sound = [child for child in children if isinstance(child, window.ttk.Combobox)]
+        mode, sound, key = [child for child in children if isinstance(child, window.ttk.Combobox)]
+        assert key.instate(["readonly"]) and key.get().startswith("\\")
+        assert "禁用" in key.cget("values") and "F8" in key.cget("values")
         assert sound.instate(["readonly"]) and sound.get() == "默认提示音"
         assert tuple(sound.cget("values")) == ("默认提示音", "Steam 警告音")
         assert (sound.winfo_x(), sound.winfo_width()) == (mode.winfo_x(), mode.winfo_width())
         field = window.ttk.Style(window.root).lookup("TCombobox", "fieldbackground", ("readonly",))
         assert field == "#202938"
-        for combo in (mode, sound):
+        for combo in (mode, sound, key):
             popdown = window.root.tk.call("ttk::combobox::PopdownWindow", str(combo))
             assert str(window.root.tk.call(f"{popdown}.f.l", "cget", "-background")) == field
         sound.current(1)
+        key.set("禁用")
         with patch.object(window, "_operation") as operation:
             next(child for child in children if isinstance(child, window.ttk.Button)
                  and child.cget("text") == "保存").invoke()
             action, (options, _) = operation.call_args.args[0]
             assert action == "save-preferences" and options["frozen_frame_sound"] == "steam"
+            assert options["manual_save_key"] == ""
         for button in (window.service_button, window.settings_button, window.play_button, window.locate_button):
             assert button.winfo_exists()
         assert all(text not in window.root.winfo_toplevel().tk.call("wm", "title", window.root._w) for text in ("GSI", "Launch daemon", "/status"))
@@ -391,20 +398,42 @@ def test_preferences_keep_secrets_on_disk_and_change_packaged_startup(tmp_path, 
     monkeypatch.setattr("sys.frozen", True, raising=False)
     worker = DaemonController(load_config(path), path, queue.Queue())
     assert worker.config.obs.frozen_frame_sound == "default"
+    assert worker.config.rules.manual_save_key == "\\"
     with patch.object(worker, "set_autostart") as change:
         worker._dispatch(("save-preferences", (dict(kills=4, wingman=1, mode="smart", delete=False,
-                                                    folder="new clips", frozen_frame_sound="steam"), True)))
+                                                    folder="new clips", frozen_frame_sound="steam",
+                                                    manual_save_key="F8"), True)))
         change.assert_called_once_with(True)
     assert worker.manage_task and worker.config.rules.min_round_kills == 4
     assert worker.config.rules.wingman_min_round_kills == 1 and worker.config.rules.awp_min_kills == 3
     assert worker.config.output.output_dir == tmp_path / "new clips" and worker.config.output.trim_mode == "smart"
     assert not worker.config.output.delete_raw_replay_after_trim
     assert worker.config.obs.frozen_frame_sound == load_config(path).obs.frozen_frame_sound == "steam"
+    assert load_config(path).rules.manual_save_key == "F8"
     assert "runtime-only" not in path.read_text() and "disk" in path.read_text()
     with pytest.raises(ValueError, match="frozen_frame_sound"):
         worker._dispatch(("save-preferences", (dict(kills=4, wingman=1, mode="smart", delete=False,
                                                     folder="new clips", frozen_frame_sound="invalid"), None)))
     assert load_config(path).obs.frozen_frame_sound == "steam"
+
+
+@pytest.mark.parametrize("success", [True, False])
+def test_editor_reveals_only_successfully_replaced_video(tmp_path, monkeypatch, success):
+    path = tmp_path / "config.toml"
+    path.write_text('[output]\noutput_dir="."')
+    worker = DaemonController(load_config(path), path, queue.Queue())
+    name = "a highlight.mp4"
+    worker._records = [dict(filename=name)]
+    monkeypatch.setattr("autoclip.gui.sys", SimpleNamespace(platform="win32"))
+    with (patch("autoclip.gui.compact_highlight", side_effect=None if success else ValueError("failed")),
+          patch.object(os, "startfile", create=True) as start):
+        worker._compact(name)
+        worker._editor.join(2)
+        assert not worker._editor.is_alive()
+        if success:
+            start.assert_called_once_with("explorer.exe", arguments=f'/select,"{tmp_path / name}"', show_cmd=4)
+        else:
+            start.assert_not_called()
 
 
 def test_compact_action_requires_existing_eligible_file(tmp_path):

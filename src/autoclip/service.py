@@ -21,6 +21,7 @@ from .gsi_server import GsiServer
 from .instance_lock import InstanceLock
 from .obs_ws import ObsClient, ObsError, ObsExpired, ObsNotSubmitted, SaveAttempt
 from .pending_store import PendingClip, PendingStore, ReplayIdentity
+from .round_hotkey import RoundHotkey
 from .state_machine import CaptureState, RoundContext, RoundStateMachine, SaveDecision
 
 logger = logging.getLogger(__name__)
@@ -64,6 +65,7 @@ class AutoClipService:
         self._archiver = Clipper(config, detector=detector)
         self._state = RoundStateMachine(config.rules, config.timing, config.obs, clock=clock,
                                         trim_mode=config.output.trim_mode)
+        self._hotkey = RoundHotkey(config.rules.manual_save_key, self._mark_round)
         self._timers: dict[int, tuple[asyncio.TimerHandle, SaveDecision]] = {}
         self._saves: asyncio.Queue[SaveDecision] = asyncio.Queue(maxsize=_MAX_CAPTURES)
         self._replays: asyncio.Queue[PendingClip] = asyncio.Queue()
@@ -129,6 +131,7 @@ class AutoClipService:
                 self._watch("recovery", asyncio.create_task(self._retry_worker(), name="autoclip-recovery"))
                 await self._gpu_watchdog.start()
                 self._started_at = self._clock()
+                self._hotkey.start()
                 return port
             except BaseException:
                 self._stopping = True
@@ -146,6 +149,7 @@ class AutoClipService:
         try:
             self._gpu_watchdog.request_stop()
             self._frame_watchdog.request_stop()  # Silence alerts before the replay flush.
+            await self._hotkey.close()
             await self._audio.close()
             await self._notifier.close()
             for timer, decision in tuple(self._timers.values()):
@@ -270,13 +274,23 @@ class AutoClipService:
         self._gsi_packets += 1
         self._last_gsi_at = self._clock()
         self._frame_watchdog.note_cs2_activity()
-        decision = self._state.ingest(payload, now=self._last_gsi_at)
+        self._schedule_round(self._state.ingest(payload, now=self._last_gsi_at))
+        return True
+
+    def _mark_round(self) -> None:
+        if self._stopping or self.shutdown_requested.is_set() or self._started_at is None:
+            return
+        marked, decision = self._state.mark_manual()
+        if marked:
+            self._schedule_round(decision)
+            self._audio.confirm_mark()
+
+    def _schedule_round(self, decision: SaveDecision | None) -> None:
         if decision is not None:
             self._schedule(decision)
         protection = self._state.protection
         if protection is not None and protection.state is CaptureState.QUALIFIED:
             self._schedule(protection)
-        return True
 
     def _schedule(self, decision: SaveDecision) -> None:
         key = id(decision.ctx)

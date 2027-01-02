@@ -218,6 +218,14 @@ def managed_job(replay, ctx, output):
     return record, store
 
 
+def assert_replay_times(dest):
+    expected = int(FrozenDateTime.now().timestamp()) * 1_000_000_000
+    stat = dest.stat()
+    assert stat.st_atime_ns == stat.st_mtime_ns == expected
+    if sys.platform == "win32":
+        assert getattr(stat, "st_birthtime_ns", stat.st_ctime_ns) == expected
+
+
 @pytest.mark.parametrize(("delete_raw", "suffix"), [(True, ".MP4"), (False, ".mkv")])
 def test_successful_stream_copy_is_published_and_raw_deletion_is_configurable(
     job, ctx, monkeypatch, delete_raw, suffix,
@@ -251,6 +259,7 @@ def test_successful_stream_copy_is_published_and_raw_deletion_is_configurable(
     inject_tools(monkeypatch, spawn)
     worker = Clipper(AppConfig(output=replace(output, delete_raw_replay_after_trim=delete_raw)))
     dest = asyncio.run(worker.archive(record, store))
+    assert_replay_times(dest)
     assert [command[0] for command in commands] == ["ffprobe", "ffmpeg", "ffprobe"]
     assert dest.read_bytes() == TRIM
     assert replay.exists() is not delete_raw
@@ -282,6 +291,7 @@ def test_unverified_trim_preserves_managed_recording(job, ctx, monkeypatch, prob
     inject_tools(monkeypatch, spawn)
     worker = Clipper(AppConfig(output=output))
     dest = asyncio.run(worker.archive(record, store))
+    assert_replay_times(dest)
     assert dest.read_bytes() == record.source.read_bytes() == RAW
     assert not list(dest.parent.glob(".tmp_*"))
 

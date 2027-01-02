@@ -494,18 +494,26 @@ def test_persistence_failures_are_visible_and_do_not_stop_either_worker(tmp_path
     asyncio.run(asyncio.wait_for(scenario(), 5))
 
 
-def test_quiet_round_arms_timer_and_early_capture_detaches_live_stats(tmp_path):
+@pytest.mark.parametrize("manual", [False, True])
+def test_quiet_round_arms_timer_and_early_capture_detaches_live_stats(tmp_path, monkeypatch, manual):
     async def scenario():
         settings = replace(make_config(tmp_path), obs=ObsConfig(replay_buffer_seconds=8.06))
         obs = LocalObs(tmp_path / "early.mkv")
         service = AutoClipService(settings, obs=obs, cs2_detector=ToggleDetector(True))
+        dings = []
+        monkeypatch.setattr(service._audio, "confirm_mark", lambda: dings.append(True))
         payload = {"provider": {"steamid": "A"}, "map": {"mode": "competitive", "round": 0, "phase": "live"},
                    "round": {"phase": "live"}, "player": {"steamid": "A", "state": {"round_kills": 0}}}
         await service.start()
         try:
             service._on_payload(payload)
-            payload["player"]["state"]["round_kills"] = 3
+            payload["player"]["state"]["round_kills"] = 1 if manual else 3
             service._on_payload(payload)
+            if manual:
+                assert not service._timers
+                service._mark_round()
+                service._mark_round()
+                assert dings == [True]
             assert service.status()["pending_clips"] == 1
             assert service.status()["capture_state"] == "SCHEDULED"
             while not obs.saves:
@@ -515,11 +523,14 @@ def test_quiet_round_arms_timer_and_early_capture_detaches_live_stats(tmp_path):
             service._on_payload(payload)
             assert service.status()["current_kills"] == 5
             saved, = service._pending.values()
-            assert saved.context.saved_for_round and saved.context.own_kills == 3
+            assert saved.context.saved_for_round and saved.context.own_kills == (1 if manual else 3)
+            assert saved.context.rule_reasons == (["manual"] if manual else ["multi_kill"])
             assert saved.context.trigger_reason == "buffer_overflow"
             payload["round"]["phase"] = "over"
             payload["map"]["round"] = 1
             service._on_payload(payload)
+            service._mark_round()
+            assert len(dings) == int(manual)
             assert service.status()["pending_clips"] == 1
         finally:
             await service.stop()

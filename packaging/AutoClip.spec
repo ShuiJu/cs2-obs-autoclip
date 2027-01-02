@@ -9,6 +9,7 @@ analysis = Analysis(
     datas=[
         (str(icon), "assets"),
         (str(root / "assets" / "warning.mp3"), "assets"),
+        (str(root / "assets" / "replay_sound.lua"), "assets"),
         (str(root / "cfg" / "gamestate_integration_autoclip.cfg.tpl"), "cfg"),
     ],
 )
