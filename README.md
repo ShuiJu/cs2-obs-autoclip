@@ -1,4 +1,4 @@
-# CS2-OBS-AutoClip v1.3.2
+# CS2-OBS-AutoClip v1.3.3
 
 CS2-OBS-AutoClip 根据 CS2 官方 Game State Integration（GSI）事件和 OBS Studio 回放缓存自动保存高光。它跟踪你的 SteamID，在符合条件的回合结束时请求 OBS 保存录像，并将本地归档推迟到 CS2 退出后，减少游戏过程中的磁盘和编码开销。
 
@@ -97,7 +97,13 @@ allowed_modes = ["competitive", "premier", "scrimcomp5v5", "wingman", "scrimcomp
 
 自动流复制会规范化时间戳，并可能在请求窗口前多包含最多一个 GOP。FFprobe 会检查实际时长、可解码视频以及每条源音频轨。缺少工具、窗口不安全或验证失败时保留完整回放。
 
-`[output] write_metadata_jsonl = true` 时，元数据写入 `highlights.jsonl`。仪表盘显示最新 `100` 条记录，并在可用时显示实测时长。Windows 下，归档和精简后的录像文件都以请求 OBS 保存回放的时间作为创建、访问和修改时间。
+### 录像库、备份与修复
+
+「本次已保存」统计本次服务运行期间归档的录像。「高光录像」显示录像库中最近的 `100` 段。升级后，打开列表或归档时会把 `highlights.jsonl` 和 `highlights.fallback.jsonl` 中的历史记录合并到录像目录下的 `highlights.sqlite3`。原索引保留，重复导入不会重复显示。新录像仍向 JSONL 追加导出时的记录，后续精简结果以 SQLite 为准。设置 `[output] write_metadata_jsonl = false` 可关闭自动写入和迁移。
+
+录像库更新后会自动校验并替换同目录的 `highlights.backup.sqlite3`。若主库丢失或损坏，程序会尝试从备份、旧索引和录像文件名恢复。损坏的数据库保留为 `*.damaged`，异常索引行的原始字节保存在库内。遇到权限限制时，程序保留原文件，仍显示可恢复的记录。恢复访问权限后点击「刷新」可再次导入。备份仅包含元数据，无法恢复被删除的视频。
+
+仅凭文件名恢复的记录显示文件大小，缺少击杀时间时无法精简。Windows 下，归档和精简后的录像文件都以请求 OBS 保存回放的时间作为创建、访问和修改时间。
 
 ### 精简垃圾时间
 

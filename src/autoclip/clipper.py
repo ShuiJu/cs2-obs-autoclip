@@ -12,8 +12,7 @@ import re
 import shutil
 import stat
 import tempfile
-import time
-from contextlib import contextmanager, suppress
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
@@ -21,9 +20,9 @@ from typing import Callable, ParamSpec, TypeVar
 
 from .config import AppConfig, OutputConfig
 from .cs2_detector import ProcessDetector, ProcessState, default_process_detector
-from .instance_lock import InstanceLock
+from .history import save_highlight
 from .pending_store import PendingClip, PendingStore, ReplayIdentity, _sync_directory
-from .replay_files import delete_verified, move_new, pinned, save_time_ns, stamp_replay
+from .replay_files import delete_verified, inherit_output_permissions, move_new, pinned, save_time_ns, stamp_replay
 from .state_machine import RoundContext, action_end, approach_lead
 
 if os.name == "nt":
@@ -293,6 +292,7 @@ def _publish(job: PendingClip, store: PendingStore | None, temp: Path,
     # The durable publication checkpoint includes mtime. Stamp the validated
     # private file before recording that identity, never the OBS source.
     identity.verify(temp)
+    inherit_output_permissions(temp, temp.parent.parent)
     stamp_replay(temp, save_time_ns(job.saved_at_wall))
     # Only the timestamp may change. Do not adopt a substituted file's identity.
     identity = replace(identity, mtime_ns=temp.lstat().st_mtime_ns)
@@ -320,25 +320,6 @@ def _publish(job: PendingClip, store: PendingStore | None, temp: Path,
         identity.verify(target)
         _sync_directory(output_dir)
         return target
-
-
-@contextmanager
-def metadata_writer(index: Path):
-    """Serialize daemon appends and GUI rewrites only during commit."""
-    lock = InstanceLock(index, None)
-    deadline = time.monotonic() + 3
-    while True:
-        try:
-            lock.acquire()
-            break
-        except OSError:
-            if time.monotonic() >= deadline:
-                raise
-            time.sleep(0.05)
-    try:
-        yield
-    finally:
-        lock.close()
 
 
 def _append_metadata(target: Path, job: PendingClip, window: TrimWindow | None, media: _Media) -> None:
@@ -397,12 +378,7 @@ def _append_metadata(target: Path, job: PendingClip, window: TrimWindow | None, 
         "trim_start_sec": window.start if window else None,
         "trim_end_sec": window.end if window else None,
     }
-    try:
-        index = target.with_name("highlights.jsonl")
-        with metadata_writer(index), index.open("a", encoding="utf-8") as metadata:
-            metadata.write(json.dumps(record) + "\n")
-    except OSError as exc:
-        log.warning("Archived %s but could not append highlight metadata: %s", target, exc)
+    save_highlight(target.parent, record)
 
 
 class MediaError(Exception):

@@ -1,6 +1,6 @@
 """Standard-library dashboard for the AutoClip daemon.
 
-Tk is kept on the main thread.  HTTP, JSONL and process work are performed by
+Tk is kept on the main thread.  HTTP, history and process work are performed by
 one worker so a stopped daemon or unavailable OBS never freezes the window.
 """
 
@@ -10,13 +10,11 @@ import asyncio
 import ctypes
 from ctypes import wintypes as w
 from dataclasses import replace
-from datetime import datetime
 import json
 import math
 import os
 from pathlib import Path
 import queue
-import re
 import subprocess
 import sys
 import threading
@@ -30,6 +28,7 @@ from .config import (AppConfig, RulesConfig, ensure_auth_token, load_config, loc
                      save_preferences, save_theme)
 from .daemon_control import Daemon, DaemonControl, task_state
 from .diagnostics import buffer_state, diagnose, gsi_activity
+from .history import HISTORY_LIMIT, format_saved_time, history_signature, load_history
 from .instance_lock import InstanceLock
 from .obs_config_reader import ObsSettings, read_obs_config
 from .replay_sound import ensure_replay_sound
@@ -63,7 +62,6 @@ _MAP_NAMES = {
     "train": "Train",
     "vertigo": "Vertigo",
 }
-_FILENAME_TIME = re.compile(r"(?<!\d)(?P<date>\d{8})_(?P<time>\d{6})(?!\d)")
 
 
 def _display_map(value: object) -> str:
@@ -80,54 +78,6 @@ def _display_map(value: object) -> str:
             raw = raw[len(prefix):]
             break
     return raw.replace("_", " ").title()
-
-
-def _as_datetime(value: object) -> datetime | None:
-    if not isinstance(value, str) or not value.strip():
-        return None
-    try:
-        return datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
-    except (TypeError, ValueError, OverflowError):
-        return None
-
-
-def _format_datetime(value: datetime) -> str:
-    return value.astimezone().strftime("%Y-%m-%d %H:%M:%S") if value.tzinfo else value.strftime("%Y-%m-%d %H:%M:%S")
-
-
-def format_saved_time(record: Mapping[str, Any], output_dir: Path | str | None = None) -> str:
-    """Choose and format ISO, filename, file-mtime, or real Unix time metadata."""
-    saved_iso = _as_datetime(record.get("saved_at_iso"))
-    if saved_iso is not None:
-        return _format_datetime(saved_iso)
-
-    filename = str(record.get("filename") or "")
-    match = _FILENAME_TIME.search(Path(filename).name)
-    if match:
-        try:
-            stamp = datetime.strptime(
-                f"{match.group('date')}_{match.group('time')}", "%Y%m%d_%H%M%S"
-            )
-        except ValueError:
-            stamp = None
-        if stamp is not None:
-            return _format_datetime(stamp)
-
-    if output_dir is not None and filename:
-        try:
-            modified = (Path(output_dir) / Path(filename).name).stat().st_mtime
-            return _format_datetime(datetime.fromtimestamp(modified).astimezone())
-        except (OSError, ValueError, OverflowError):
-            pass
-
-    epoch = record.get("saved_at")
-    # Values from monotonic() are intentionally rejected: they are not wall time.
-    if type(epoch) in (int, float) and math.isfinite(float(epoch)) and float(epoch) > 1_000_000_000:
-        try:
-            return _format_datetime(datetime.fromtimestamp(float(epoch)).astimezone())
-        except (OSError, OverflowError, ValueError):
-            pass
-    return "未知时间"
 
 
 def _rule_value(rules: object | None, name: str, default: object) -> object:
@@ -259,7 +209,7 @@ def format_highlight(
     round_num = record.get("round_num")
     try:
         valid_round = round_num is not None and str(round_num).strip() != "" and int(round_num) > 0
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         valid_round = False
     map_round = f"{map_name} · 第 {int(round_num)} 回合" if valid_round else map_name
 
@@ -298,7 +248,7 @@ def read_jsonl_incremental(
     path: Path,
     previous: HistoryCursor | tuple[int, int] = (0, 0),
     previous_records: Iterable[Mapping[str, Any]] = (),
-    limit: int = 100,
+    limit: int = HISTORY_LIMIT,
 ) -> tuple[HistoryCursor | tuple[int, int], list[dict[str, Any]]]:
     """Read complete lines backwards, resuming at the last committed byte."""
     if limit <= 0:
@@ -381,9 +331,7 @@ class _Worker(threading.Thread, DaemonControl):
         self._lock = threading.Lock()
         self._refresh = False
         self._latest = None
-        self._json_state = (0, 0)
-        self._records = []
-        self._rows = []
+        self._reset_history()
         self._editing = ""
         self._editor: threading.Thread | None = None
         self.wake_ui: Callable[[], None] | None = None
@@ -431,15 +379,36 @@ class _Worker(threading.Thread, DaemonControl):
             snapshot, self._latest = self._latest, None
             return snapshot
 
+    def _reset_history(self) -> None:
+        self._json_state = None
+        self._records = []
+        self._rows = []
+        self._blocked = []
+        self._history_warning = self._notice = ""
+        self._notice_until = 0.0
+
+    def _read_history(self, daemon: Daemon) -> None:
+        directory = self.config.output.output_dir
+        saved = daemon.status.get("saved_clips_session")
+        state = (saved, history_signature(directory, self._blocked))
+        if state == self._json_state:
+            return
+        history = load_history(directory, persist=self.config.output.write_metadata_jsonl)
+        self._blocked = history.blocked
+        self._history_warning = history.warning
+        self._notice = history.notice
+        self._notice_until = time.monotonic() + 12
+        if history.records or not history.warning:
+            self._records = history.records
+            self._rows = [(r["filename"], format_highlight(r, directory, self.config.rules))
+                          for r in self._records]
+        self._json_state = (saved, history_signature(directory, self._blocked))
+
     def _emit_snapshot(self, daemon: Daemon) -> None:
         directory = self.config.output.output_dir
-        state, records = read_jsonl_incremental(directory / "highlights.jsonl", self._json_state, self._records)
-        if state != self._json_state or records != self._records:
-            self._rows = [(Path(str(record.get("filename") or "")).name,
-                           format_highlight(record, directory, self.config.rules)) for record in records]
-            self._json_state, self._records = state, records
+        self._read_history(daemon)
         rows = []
-        for record, (name, values) in zip(records, self._rows):
+        for record, (name, values) in zip(self._records, self._rows):
             action = ""
             if name and name == record.get("filename") and dead_gaps(record, self.config.timing):
                 path = directory / name
@@ -447,7 +416,8 @@ class _Worker(threading.Thread, DaemonControl):
                     action = "精简中…" if self._editing == name else "精简垃圾时间"
             rows.append((name, (*values, action)))
         snapshot = {"online": daemon.online, "daemon": daemon.state, "status": daemon.status,
-                    "json_state": state, "rows": rows}
+                    "json_state": self._json_state, "rows": rows, "history_warning": self._history_warning,
+                    "history_notice": self._notice if time.monotonic() < self._notice_until else ""}
         with self._lock:
             notify = self._latest is None
             self._latest = snapshot
@@ -461,7 +431,7 @@ class _Worker(threading.Thread, DaemonControl):
         current = ensure_auth_token(self.config_path, load_config(self.config_path))
         if current != self.config:
             self.config = current
-            self._json_state, self._records, self._rows = (0, 0), [], []
+            self._reset_history()
             self._emit("config", current)
 
     def _compact(self, filename: str) -> None:
@@ -513,16 +483,14 @@ class _Worker(threading.Thread, DaemonControl):
                 else:
                     command = self.commands.get(timeout=max(0, next_poll - time.monotonic()))
             except queue.Empty:
-                with self._lock:
-                    if self._refresh:
-                        continue
-                    self._refresh = True
                 command = "poll"
             if self.stop_event.is_set():
                 break
             try:
                 if command in ("refresh", "poll"):
                     if not self.paused.is_set():
+                        if command == "refresh":
+                            self._json_state = None  # force a reread even when timestamps are unchanged
                         self._poll()
                 elif command == "wake":
                     if not self.events.empty():
@@ -532,7 +500,7 @@ class _Worker(threading.Thread, DaemonControl):
             except Exception as error:
                 self._emit("message", ("error", str(error)))
             finally:
-                if command in ("refresh", "poll"):
+                if command == "refresh":
                     with self._lock:
                         self._refresh = False
                 if command in ("start", "stop", "refresh", "poll"):
@@ -600,7 +568,7 @@ class _Worker(threading.Thread, DaemonControl):
                 settings, startup = value
                 current = save_preferences(self.config_path, **settings)
                 self.config = current
-                self._json_state, self._records, self._rows = (0, 0), [], []
+                self._reset_history()
                 self._emit("config", current)
                 self.command("refresh")
                 if startup is not None:
@@ -618,7 +586,7 @@ class _Worker(threading.Thread, DaemonControl):
                 try:
                     self._reload()
                     self.config = refresh_local_settings(self.config_path, settings)
-                    self._json_state, self._records, self._rows = (0, 0), [], []
+                    self._reset_history()
                     self._emit("config", self.config)
                     if directory:
                         install_gsi(directory, self.config.gsi)
@@ -841,12 +809,12 @@ class AutoClipWindow:
         self._switching = ""
         self._daemon_state = "initial"
         self.row_file: dict[str, str] = {}
-        self._last_json_state: tuple[int, int] = (-1, -1)
+        self._last_json_state = None
         self._rows = []
         self._operations = 0
         self._compact_buttons: dict[str, Any] = {}
         self._hover_row = ""
-        self._warning = ""
+        self._warning = self._history_notice = ""
         self._error = ""
         self.service_value_var = tk.StringVar(value="检测中…")
         self.service_sub_var = tk.StringVar()
@@ -1387,7 +1355,7 @@ class AutoClipWindow:
             ("time", "保存时间", 165, 150, "w", False),
             ("map_round", "地图 / 回合", 155, 135, "w", False),
             ("reason", "保存原因", 225, 130, "w", True),
-            ("duration", "时长", 84, 75, "e", False),
+            ("duration", "时长 / 大小", 98, 88, "e", False),
             ("action", "操作", 122, 112, "center", False),
         ):
             self.table.heading(column, text=heading, anchor=anchor)
@@ -1652,7 +1620,7 @@ class AutoClipWindow:
         self.service_button.configure(text=label, state="normal" if enabled else "disabled",
                                       style="Danger.TButton" if self._daemon_state == "running" else "Primary.TButton",
                                       cursor="hand2" if enabled else "")
-        if alert := self._error or self._warning:
+        if alert := self._error or self._warning or self._history_notice:
             self.alert.configure(text=alert + "    ×" if self._error else alert,
                                  cursor="hand2" if self._error else "")
             self.alert.grid()
@@ -1677,6 +1645,8 @@ class AutoClipWindow:
         if online and status.get("degraded"):
             self._warning = ("有录像暂时无法归档，正在自动重试。" if status.get("archive_errors")
                              else "部分任务异常，请在设置中运行诊断。")
+        self._warning = self._warning or snapshot.get("history_warning", "")
+        self._history_notice = snapshot.get("history_notice", "")
         if online:
             uptime = _format_uptime_cn(status.get("uptime_sec"))
             self.service_value_var.set(f"已运行 {uptime}" if uptime else "运行中")

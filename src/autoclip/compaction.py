@@ -2,18 +2,18 @@
 
 from __future__ import annotations
 
-import json
 import math
 import os
 from pathlib import Path
 import shutil
 import tempfile
 
-from .clipper import Clipper, MediaError, _disk, _require_exit, metadata_writer, resolve_media_tools
+from .clipper import Clipper, MediaError, _disk, _require_exit, resolve_media_tools
 from .config import AppConfig, TimingConfig
 from .cs2_detector import ProcessDetector
+from .history import edit_history
 from .pending_store import ReplayIdentity
-from .replay_files import save_time_ns, stamp_replay
+from .replay_files import copy_dacl, save_time_ns, stamp_replay
 
 
 def dead_gaps(record: dict, timing: TimingConfig) -> list[tuple[float, float]]:
@@ -51,45 +51,29 @@ def _filters(segments: list[tuple[float, float]], tracks: int) -> list[str]:
 
 
 def _commit(source: Path, identity: ReplayIdentity, temp: Path, record: dict, updated: dict) -> None:
-    index = source.with_name("highlights.jsonl")
-    staged = temp.with_name("index.tmp")
     backup = temp.with_name("original.bak")
     try:
         stamp = save_time_ns(record.get("saved_at_iso") or record.get("saved_at_wall"))
     except (ValueError, TypeError, OverflowError, OSError):
         stamp = identity.mtime_ns
-    with metadata_writer(index):
-        # Re-read after encoding so concurrent daemon appends survive.
-        found = False
-        with index.open("rb") as current, staged.open("xb") as new:
-            for line in current:
-                try:
-                    row = json.loads(line)
-                except ValueError:
-                    row = None
-                if isinstance(row, dict) and row.get("filename") == source.name:
-                    if found or row != record:
-                        raise ValueError("高光记录已变更，请刷新后再试。")
-                    found = True
-                    line = (json.dumps(updated) + "\n").encode()
-                new.write(line)
-            if not found:
-                raise ValueError("找不到原高光记录，请刷新后再试。")
-            new.flush()
-            os.fsync(new.fileno())
-        identity.verify(source)
-        try:
-            os.link(source, backup)
-        except OSError:
-            shutil.copyfile(source, backup)
-        identity.verify(source)
-        os.replace(temp, source)
-        try:
+    identity.verify(source)
+    copy_dacl(source, temp)
+    try:
+        os.link(source, backup)
+    except OSError:
+        shutil.copyfile(source, backup)
+        copy_dacl(source, backup)
+    replaced = False
+    try:
+        with edit_history(source.parent, record, updated):
+            identity.verify(source)
+            os.replace(temp, source)
+            replaced = True
             stamp_replay(source, stamp)
-            os.replace(staged, index)
-        except BaseException:
+    except BaseException:
+        if replaced:
             os.replace(backup, source)
-            raise
+        raise
 
 
 async def compact_highlight(config: AppConfig, record: dict, *, detector: ProcessDetector | None = None) -> dict:

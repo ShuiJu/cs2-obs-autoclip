@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from autoclip.config import AppConfig, ConfigError, RulesConfig, UiConfig, load_config
+from autoclip.config import AppConfig, ConfigError, OutputConfig, RulesConfig, UiConfig, load_config
 from autoclip.daemon_control import Daemon, EXIT_TIMEOUT
 from autoclip.obs_config_reader import ObsSettings
 from autoclip.service import AutoClipService
@@ -167,6 +167,90 @@ def test_controller_replaces_snapshot_and_rejects_legacy_health():
     assert worker.take_snapshot() is None
 
 
+def test_history_recovers_five_exports_when_index_denied_then_prefers_metadata(tmp_path, monkeypatch):
+    directory = tmp_path / "素材E"
+    directory.mkdir()
+    names = ["20270102_194714_dust2_R11_3K_2HS.mp4", "20270102_194849_dust2_R12_3K_2HS.mp4",
+             "20270102_195328_dust2_R16_3K_2HS.mp4", "20270102_214157_mirage_R08_1K.mp4",
+             "20270102_222552_dust2_R17_4K_3HS.mp4"]
+    for name in names + ["Replay 2027-01-02 22-25-52.mp4", "notes.mp4", names[0] + ".tmp"]:
+        (directory / name).write_bytes(b"clip")
+    (directory / "20270102_222555_dust2_R18_3K.mp4").mkdir()
+    index = directory / "highlights.jsonl"
+    record = dict(filename=names[-1], achieved_duration_sec=37.86, rule_reasons=["manual"],
+                  kill_offsets_sec=[3, 25])
+    index.write_bytes(b"invalid\n" + json.dumps(record).encode() + b"\r\n")
+    worker = DaemonController(AppConfig(output=OutputConfig(output_dir=directory)), None, queue.Queue())
+    daemon = Daemon("running", {"saved_clips_session": 5})
+    original_open = Path.open
+
+    def denied(path, *args, **kwargs):
+        if path == index:
+            raise PermissionError("denied")
+        return original_open(path, *args, **kwargs)
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(Path, "open", denied)
+        worker._emit_snapshot(daemon)
+        snapshot = worker.take_snapshot()
+        assert snapshot["status"]["saved_clips_session"] == 5 and "权限" in snapshot["history_warning"]
+        assert [name for name, _ in snapshot["rows"]] == names
+        assert snapshot["rows"][-1][1][:3] == ("2027-01-02 22:25:52", "Dust2 · 第 17 回合", "4 连杀（3 爆头）")
+        assert all(not values[-1] for _, values in snapshot["rows"])
+    worker._emit_snapshot(daemon)
+    restored = worker.take_snapshot()
+    assert not restored["history_warning"] and [name for name, _ in restored["rows"]] == names
+    assert restored["rows"][-1][1][2:] == ("手工现包", "37.9 秒", "精简垃圾时间")
+
+
+def test_history_refresh_bypasses_unchanged_directory_and_index_timestamps(tmp_path):
+    worker = DaemonController(AppConfig(output=OutputConfig(output_dir=tmp_path)), None, queue.Queue())
+    worker.inspect = lambda: Daemon("absent")
+    index = tmp_path / "highlights.jsonl"
+    index.write_bytes(b'{"filename":"old.mp4","achieved_duration_sec":12}\n')
+    worker._poll()
+    worker.take_snapshot()
+    worker.events.get_nowait()
+    directory_stamp, index_stamp = tmp_path.stat().st_mtime_ns, index.stat().st_mtime_ns
+    name = "20270102_222552_aim_botz_R17_1K_KNIFE_2.MKV"
+    (tmp_path / name).write_bytes(b"clip")
+    index.write_bytes(index.read_bytes().replace(b"12", b"23"))
+    os.utime(index, ns=(index_stamp, index_stamp))
+    os.utime(tmp_path, ns=(directory_stamp, directory_stamp))
+    worker.set_visible(True)
+    worker.start()
+    try:
+        assert worker.events.get(timeout=2) == ("snapshot", None)
+        rows = dict(worker.take_snapshot()["rows"])
+        assert rows["old.mp4"][3] == "23.0 秒"
+        assert rows[name][1:3] == ("Aim Botz · 第 17 回合", "刀杀高光 · 1 杀")
+    finally:
+        worker.close()
+        worker.join(2)
+
+
+def test_history_merges_new_exports_with_fallback_and_edits_imported_record(tmp_path):
+    worker = DaemonController(AppConfig(output=OutputConfig(output_dir=tmp_path)), None, queue.Queue())
+    daemon = Daemon("running", {"saved_clips_session": 0})
+    worker._emit_snapshot(daemon)
+    assert not worker.take_snapshot()["rows"]
+    name = "20270102_222552_dust2_R17_4K_3HS.mp4"
+    (tmp_path / name).write_bytes(b"clip")
+    daemon.status["saved_clips_session"] = 1
+    worker._emit_snapshot(daemon)
+    assert worker.take_snapshot()["rows"][0][0] == name
+    fallback = tmp_path / "highlights.fallback.jsonl"
+    record = dict(filename=name, kill_offsets_sec=[3, 27], achieved_duration_sec=30)
+    fallback.write_text(json.dumps(record) + "\n")
+    worker._emit_snapshot(daemon)
+    rows = worker.take_snapshot()["rows"]
+    assert len(rows) == 1 and rows[0][1][3:] == ("30.0 秒", "精简垃圾时间")
+    with patch("autoclip.gui.compact_highlight") as edit, patch("autoclip.gui._reveal_file"):
+        worker._compact(name)
+        worker._editor.join(2)
+        edit.assert_awaited_once_with(worker.config, record)
+
+
 def test_root_visibility_coalesces_refresh_and_hidden_worker_blocks():
     waits = queue.Queue()
 
@@ -299,6 +383,7 @@ def test_real_window_states_geometry_selection_and_cleanup(tmp_path, monkeypatch
         window.root.geometry(f"{window.px(780)}x{window.px(470)}")
         window.root.update_idletasks()
         fixed_width = sum(window.table.column(name, "width") for name in ("time", "map_round", "duration", "action"))
+        assert window.table.heading("duration", "text") == "时长 / 大小"
         assert window.table.column("duration", "width") >= window.table.column("duration", "minwidth")
         assert fixed_width + window.table.column("reason", "width") <= window.table.winfo_width()
         window._snapshot({"online": False, "status": {}, "json_state": (1, 1), "rows": []})

@@ -155,6 +155,27 @@ def test_sanitize_windows_filename_and_disable_metadata(job, ctx):
     assert set(output.output_dir.iterdir()) == {dest}
 
 
+def test_denied_index_append_preserves_video_and_full_fallback_metadata(job, ctx, monkeypatch):
+    replay, output = job
+    output.output_dir.mkdir()
+    index = output.output_dir / "highlights.jsonl"
+    index.write_bytes(b"existing history\n")
+    original_open = Path.open
+
+    def deny_append(path, mode="r", *args, **kwargs):
+        if path == index and mode.startswith("a"):
+            raise PermissionError("denied")
+        return original_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", deny_append)
+    worker = Clipper(AppConfig(output=replace(output, trim_mode="none")))
+    dest = asyncio.run(worker.process(replay, ctx, SAVED_AT))
+    assert dest.read_bytes() == RAW and index.read_bytes() == b"existing history\n"
+    record = json.loads((dest.parent / "highlights.fallback.jsonl").read_text(encoding="utf-8"))
+    assert record["filename"] == dest.name and record["rule_reasons"] == ["knife"]
+    assert record["clip_id"] and record["saved_at_iso"]
+
+
 @pytest.mark.parametrize("commit_succeeds", [True, False])
 def test_raw_copy_racing_publication_never_replaces_a_competing_file(job, ctx, monkeypatch, commit_succeeds):
     replay, output = job

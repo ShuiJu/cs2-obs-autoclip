@@ -1,6 +1,7 @@
 """Filesystem primitives for preserving and publishing replay generations."""
 
 import os
+import tempfile
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -34,6 +35,35 @@ def stamp_replay(path: Path, ns: int) -> None:
             raise ctypes.WinError(ctypes.get_last_error())
     finally:
         _winapi.CloseHandle(handle)
+
+
+def copy_dacl(original: Path, staged: Path) -> None:
+    """Keep the private scratch directory's Windows permissions out of published files."""
+    if os.name != "nt":
+        return
+    import ctypes
+    from ctypes import wintypes as w
+
+    security = ctypes.WinDLL("advapi32", use_last_error=True)
+    get = bind(security, "GetFileSecurityW", w.BOOL, w.LPCWSTR, w.DWORD, w.LPVOID, w.DWORD, w.LPDWORD)
+    put = bind(security, "SetFileSecurityW", w.BOOL, w.LPCWSTR, w.DWORD, w.LPVOID)
+    dacl = 4  # DACL_SECURITY_INFORMATION
+    size = w.DWORD()
+    get(str(original), dacl, None, 0, ctypes.byref(size))
+    if not size.value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    descriptor = ctypes.create_string_buffer(size.value)
+    if not get(str(original), dacl, descriptor, size, ctypes.byref(size)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    if not put(str(staged), dacl, descriptor):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+def inherit_output_permissions(staged: Path, directory: Path) -> None:
+    """Sample the effective file ACL, including inherited file-only entries."""
+    if os.name == "nt":
+        with tempfile.NamedTemporaryFile(dir=directory, prefix=".acl-") as sample:
+            copy_dacl(Path(sample.name), staged)
 
 
 def move_new(source: Path, target: Path) -> None:

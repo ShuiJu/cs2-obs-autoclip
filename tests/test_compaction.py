@@ -1,9 +1,11 @@
 import asyncio
+from contextlib import contextmanager
 from datetime import datetime
 from dataclasses import replace
 import json
 import os
 from pathlib import Path
+import tempfile
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -12,7 +14,9 @@ from autoclip.clipper import Clipper, MediaBlocked, resolve_media_tools
 from autoclip.compaction import _commit, compact_highlight, dead_gaps
 from autoclip.config import AppConfig, OutputConfig, TimingConfig
 from autoclip.cs2_detector import ProcessState, Win32ProcessDetector
+from autoclip.history import BACKUP, DATABASE, edit_history, load_history
 from autoclip.pending_store import ReplayIdentity
+from autoclip.replay_files import inherit_output_permissions
 from autoclip.state_machine import RoundContext
 
 
@@ -85,24 +89,64 @@ def test_compact_commit_preserves_replay_save_time(tmp_path, legacy):
     assert source.read_bytes() == b"new"
 
 
-def test_failed_metadata_replace_rolls_back_video(tmp_path, monkeypatch):
+def test_failed_database_commit_rolls_back_video(tmp_path, monkeypatch):
     source = tmp_path / RECORD["filename"]
     source.write_bytes(b"original")
     temp = tmp_path / "temp.mp4"
     temp.write_bytes(b"new")
     index = tmp_path / "highlights.jsonl"
     index.write_text(json.dumps(RECORD))
-    replace_file = os.replace
 
-    def fail_index(src, dest):
-        if dest == index:
-            raise PermissionError
-        replace_file(src, dest)
+    @contextmanager
+    def fail_commit(*args):
+        with edit_history(*args):
+            yield
+            assert source.read_bytes() == b"new"
+            raise PermissionError("commit denied")
 
-    monkeypatch.setattr(os, "replace", fail_index)
+    monkeypatch.setattr("autoclip.compaction.edit_history", fail_commit)
     with pytest.raises(PermissionError):
         _commit(source, ReplayIdentity.read(source), temp, RECORD, dict(RECORD, compacted=True))
     assert source.read_bytes() == b"original" and json.loads(index.read_text()) == RECORD
+    assert load_history(tmp_path).records == [RECORD]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows access control")
+def test_publication_and_compaction_keep_inherited_permissions(tmp_path):
+    import ctypes
+    from ctypes import wintypes as w
+    from autoclip.win32 import bind
+
+    def dacl(path):
+        security = ctypes.WinDLL("advapi32", use_last_error=True)
+        get = bind(security, "GetFileSecurityW", w.BOOL, w.LPCWSTR, w.DWORD, w.LPVOID, w.DWORD, w.LPDWORD)
+        extract = bind(security, "GetSecurityDescriptorDacl", w.BOOL, w.LPVOID, w.LPBOOL,
+                       ctypes.POINTER(w.LPVOID), w.LPBOOL)
+        descriptor = ctypes.create_string_buffer(65536)
+        assert get(str(path), 4, descriptor, len(descriptor), ctypes.byref(w.DWORD()))
+        acl = w.LPVOID()
+        assert extract(descriptor, ctypes.byref(w.BOOL()), ctypes.byref(acl), ctypes.byref(w.BOOL()))
+        return ctypes.string_at(acl, ctypes.c_ushort.from_address(acl.value + 2).value)
+
+    source = tmp_path / RECORD["filename"]
+    source.write_bytes(b"original")
+    primary = tmp_path / "highlights.jsonl"
+    primary.write_bytes(b"existing history\n")
+    fallback = tmp_path / "highlights.fallback.jsonl"
+    fallback.write_text(json.dumps(RECORD))
+    inherited = dacl(source)
+    with tempfile.TemporaryDirectory(dir=tmp_path, prefix=".tmp_") as scratch:
+        staged = Path(scratch) / "raw.mp4"
+        staged.write_bytes(b"video")
+        inherit_output_permissions(staged, tmp_path)
+        assert dacl(staged) == inherited
+    with tempfile.TemporaryDirectory(dir=tmp_path, prefix=".compact_") as scratch:
+        temp = Path(scratch) / "compact.mp4"
+        temp.write_bytes(b"new")
+        _commit(source, ReplayIdentity.read(source), temp, RECORD, dict(RECORD, compacted=True))
+    assert all(dacl(p) == inherited for p in (source, tmp_path / DATABASE, tmp_path / BACKUP))
+    assert primary.read_bytes() == b"existing history\n" and json.loads(fallback.read_text()) == RECORD
+    assert load_history(tmp_path).records == [dict(RECORD, compacted=True)]
 
 
 def test_real_mid_gop_trim_and_compaction_have_continuous_audio(tmp_path):
@@ -145,7 +189,8 @@ def test_real_mid_gop_trim_and_compaction_have_continuous_audio(tmp_path):
         assert not record["compacted"] and record["kill_offsets_sec"][1] - record["kill_offsets_sec"][0] == pytest.approx(4)
         await check(dest)
         updated = await compact_highlight(config, record)
-        assert updated == json.loads(index.read_text()) and updated["compacted"]
+        assert load_history(dest.parent).records == [updated] and updated["compacted"]
+        assert json.loads(index.read_text()) == record  # immutable export-time metadata
         assert updated["achieved_duration_sec"] == pytest.approx(record["achieved_duration_sec"] - 2.5, abs=0.1)
         a, b, c = updated["kill_offsets_sec"]
         assert (b - a, c - b) == pytest.approx((1.5, 0.8))
