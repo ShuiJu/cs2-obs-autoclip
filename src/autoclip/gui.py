@@ -1,4 +1,4 @@
-"""Standard-library dark dashboard for the AutoClip daemon.
+"""Standard-library dashboard for the AutoClip daemon.
 
 Tk is kept on the main thread.  HTTP, JSONL and process work are performed by
 one worker so a stopped daemon or unavailable OBS never freezes the window.
@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
+from ctypes import wintypes as w
+from dataclasses import replace
 from datetime import datetime
 import json
 import math
@@ -19,13 +21,13 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any, NamedTuple
 
 from .clipper import MediaBlocked, resolve_media_tools
 from .compaction import compact_highlight, dead_gaps
 from .config import (AppConfig, RulesConfig, ensure_auth_token, load_config, local_settings, refresh_local_settings,
-                     save_preferences)
+                     save_preferences, save_theme)
 from .daemon_control import Daemon, DaemonControl, task_state
 from .diagnostics import buffer_state, diagnose, gsi_activity
 from .instance_lock import InstanceLock
@@ -33,6 +35,8 @@ from .obs_config_reader import ObsSettings, read_obs_config
 from .replay_sound import ensure_replay_sound
 from .round_hotkey import KEYS
 from .steam_locator import find_cs2_cfg_dir, install_gsi
+from .tray import WindowsTray
+from .win32 import bind
 
 
 _MAP_NAMES = {
@@ -382,6 +386,7 @@ class _Worker(threading.Thread, DaemonControl):
         self._rows = []
         self._editing = ""
         self._editor: threading.Thread | None = None
+        self.wake_ui: Callable[[], None] | None = None
 
     def command(self, value: Any) -> None:
         if self.stop_event.is_set():
@@ -414,6 +419,12 @@ class _Worker(threading.Thread, DaemonControl):
     def _emit(self, kind: str, value: Any) -> None:
         if not self.stop_event.is_set():
             self.events.put((kind, value))
+            if kind == "tray" or self.paused.is_set():
+                self._wake_ui()
+
+    def _wake_ui(self) -> None:
+        if wake := self.wake_ui:
+            wake()
 
     def take_snapshot(self):
         with self._lock:
@@ -438,9 +449,10 @@ class _Worker(threading.Thread, DaemonControl):
         snapshot = {"online": daemon.online, "daemon": daemon.state, "status": daemon.status,
                     "json_state": state, "rows": rows}
         with self._lock:
-            if self._latest is None:
-                self._emit("snapshot", None)
+            notify = self._latest is None
             self._latest = snapshot
+        if notify:
+            self._emit("snapshot", None)
 
     def _poll(self) -> None:
         self._emit_snapshot(self.inspect())
@@ -512,7 +524,10 @@ class _Worker(threading.Thread, DaemonControl):
                 if command in ("refresh", "poll"):
                     if not self.paused.is_set():
                         self._poll()
-                elif command != "wake":
+                elif command == "wake":
+                    if not self.events.empty():
+                        self._wake_ui()
+                else:
                     self._dispatch(command)
             except Exception as error:
                 self._emit("message", ("error", str(error)))
@@ -524,7 +539,7 @@ class _Worker(threading.Thread, DaemonControl):
                     next_poll = time.monotonic() + self.poll_interval
                 action = command[0] if isinstance(command, tuple) and command else command
                 if action in ("start", "stop", "setup", "apply", "winget", "install", "diagnostics",
-                              "preferences", "save-preferences"):
+                              "preferences", "save-preferences", "theme"):
                     self._emit("done", action)
 
         if self._editor is not None:
@@ -569,7 +584,12 @@ class _Worker(threading.Thread, DaemonControl):
                               "--source", "winget", "--scope", "user"], creationflags=subprocess.CREATE_NEW_CONSOLE)
         elif isinstance(command, tuple):
             action, value = command
-            if action == "compact":
+            if action == "tray":
+                self._emit("tray", value)
+            elif action == "theme":
+                self.config = replace(self.config, ui=save_theme(self.config_path, value))
+                self._emit("config", self.config)
+            elif action == "compact":
                 self._compact(value)
             elif action == "edited":
                 self._editing = ""
@@ -663,16 +683,17 @@ def _set_dpi_awareness() -> None:
             pass
 
 
-def _set_dark_titlebar(root: Any) -> None:
+def _set_titlebar(root: Any, dark: bool) -> None:
     if sys.platform != "win32":
         return
     try:
         root.update_idletasks()
-        user32 = ctypes.windll.user32
+        ancestor = bind(ctypes.windll.user32, "GetAncestor", w.HWND, w.HWND, w.UINT)
         raw_hwnd = root.winfo_id()
-        hwnd = ctypes.c_void_p(user32.GetAncestor(raw_hwnd, 2) or raw_hwnd)
-        enabled = ctypes.c_int(1)
-        dwm = ctypes.windll.dwmapi.DwmSetWindowAttribute
+        hwnd = ancestor(raw_hwnd, 2) or raw_hwnd
+        enabled = ctypes.c_int(dark)
+        dwm = bind(ctypes.windll.dwmapi, "DwmSetWindowAttribute", w.LONG,
+                   w.HWND, w.DWORD, ctypes.c_void_p, w.DWORD)
         for attribute in (20, 19):
             if dwm(hwnd, attribute, ctypes.byref(enabled), ctypes.sizeof(enabled)) == 0:
                 break
@@ -696,8 +717,6 @@ def _format_uptime_cn(value: object) -> str:
 
 def _pending_clip_text(status: Mapping[str, Any]) -> str:
     """Return the separate queue line shown only while work remains."""
-    if status.get("capture_only"):
-        return "仅在 OBS 端保存"
     if status.get("recovery_pending"):
         return f"{status['recovery_pending']} 段正在恢复"
     if status.get("capture_in_flight"):
@@ -725,14 +744,32 @@ _MODE_NAMES = {
 _MODE_CANONICAL = {"scrimcomp2v2": "wingman", "scrimcomp5v5": "premier"}
 
 
-_BG = "#11151D"
-_PANEL = "#1A202B"
-_BORDER = "#2D3748"
-_FIELD = "#202938"
-_TEXT = "#EEF3FB"
-_MUTED = "#9FAFC5"
-_ACCENT = "#79B7FF"
-_SELECTION = "#294768"
+class Palette(NamedTuple):
+    canvas: str
+    stripe: str
+    surface: str
+    line: str
+    thumb: str
+    border: str
+    primary: str
+    body: str
+    secondary: str
+    muted: str
+    ready: str
+    amber: str
+    hover: str
+    selection: str
+    error: str
+
+
+_PALETTES = {
+    "dark": Palette("#0F0F10", "#141416", "#1C1C1E", "#2A2A2C", "#2B2B2E", "#3A3A3D",
+                    "#ECEAE6", "#D3D0CA", "#8A8780", "#63615C", "#8DBF8B", "#E0A24A",
+                    "#222224", "#373531", "#FF938C"),
+    "light": Palette("#F7F6F3", "#F2F0EB", "#FFFFFF", "#E3E0D9", "#DFDCD4", "#CFCBC2",
+                     "#1C1B19", "#393732", "#6E6A62", "#A29E95", "#3F8A4A", "#B7791F",
+                     "#ECE9E2", "#E5DFD3", "#B12C25"),
+}
 _FONT = "Microsoft YaHei UI"
 
 
@@ -756,21 +793,27 @@ class AutoClipWindow:
         self.root.title("CS2 高光自动回放")
         self.root.geometry(f"{self.px(900)}x{self.px(560)}")
         self.root.minsize(self.px(780), self.px(470))
-        self.root.configure(bg=_BG)
-        project_dir = Path(__file__).resolve().parents[2]
+        self.colors = _PALETTES[config.ui.theme]
+        self.root.configure(bg=self.colors.canvas)
+        package = Path(__file__).resolve().parent
+        project_dir = package.parent.parent if package.parent.name == "src" else package
         resource_dir = Path(getattr(sys, "_MEIPASS", project_dir))
-        icon_file = resource_dir / "assets" / "autoclip.ico"
+        icon_file = self._icon_file = resource_dir / "assets" / "autoclip.ico"
         if icon_file.is_file():
             try:
                 self.root.iconbitmap(default=str(icon_file))
             except tk.TclError:
                 pass
-        _set_dark_titlebar(self.root)
+        _set_titlebar(self.root, config.ui.theme == "dark")
         self.events: queue.Queue[tuple[str, Any]] = queue.Queue()
         self.worker = _Worker(config, self.config_path, self.events)
         self._after: str | None = None
         self._close_after: str | None = None
         self._destroyed = False
+        self._tray: WindowsTray | None = None
+        self._attention = False
+        self._dot_roles = ("muted", "muted", "muted")
+        self._deferred: list[tuple[str, Any]] = []
         self._switching = ""
         self._daemon_state = "initial"
         self.row_file: dict[str, str] = {}
@@ -790,7 +833,9 @@ class AutoClipWindow:
         self.count_var = tk.StringVar(value="高光录像 · 0 段")
         self._build()
         self._update_controls()
-        self.root.protocol("WM_DELETE_WINDOW", self.close)
+        self.root.protocol("WM_DELETE_WINDOW", self._request_close)
+        self.root.bind("<<TrayWake>>", self._tray_wake)
+        self._sync_tray()
         self.root.bind("<Unmap>", self._on_unmap, add="+")
         self.root.bind("<Map>", self._on_map)
         self.worker.start()
@@ -813,10 +858,11 @@ class AutoClipWindow:
     def _build_settings(self) -> None:
         # A native Windows menu ignores the Tk palette. Keep the flyout inside
         # the client area and anchored to the header across resizes.
-        menu = self.settings_menu = self.tk.Frame(self.root, bg=_FIELD, highlightthickness=1,
-                                                  highlightbackground="#3B4A60", padx=4, pady=4)
+        menu = self.settings_menu = self.tk.Frame(self.root, bg=self.colors.surface, highlightthickness=1,
+                                                  highlightbackground=self.colors.line, padx=4, pady=4)
         actions = [
             ("偏好设置", lambda: self._operation("preferences")),
+            (self._theme_label(), self._toggle_theme),
             ("运行诊断", lambda: self._operation("diagnostics")),
             ("检测并配置本机", self._setup_machine),
             ("安装 CS2 GSI", self._install_gsi),
@@ -829,11 +875,13 @@ class AutoClipWindow:
             command()
 
         for index, (label, command) in enumerate(actions):
-            if index == 2:
-                self.tk.Frame(menu, height=1, bg="#38465B").pack(fill="x", padx=6, pady=4)
+            if index == 3:
+                self.ttk.Frame(menu, height=1, style="Rule.TFrame").pack(fill="x", padx=6, pady=4)
             item = self.ttk.Button(menu, text=label, style="Menu.TButton", width=18, cursor="hand2",
                                    command=lambda cmd=command: invoke(cmd))
             item.pack(fill="x")
+            if index == 1:
+                self.theme_button = item
             item.bind("<Down>", lambda e: e.widget.tk_focusNext().focus_set())
             item.bind("<Up>", lambda e: e.widget.tk_focusPrev().focus_set())
 
@@ -891,7 +939,7 @@ class AutoClipWindow:
         elif kind == "saved":
             note = "偏好设置已保存。"
             if self._daemon_state == "running":
-                note += "重启后台服务后使用新设置。"
+                note += "托盘设置立即生效。后台服务设置将在重启服务后生效。"
             self._notice("偏好设置", note)
         elif kind == "startup-error":
             self._notice("偏好设置", "其他偏好已保存。登录启动设置失败，请检查 Windows 任务计划程序。")
@@ -906,7 +954,7 @@ class AutoClipWindow:
                 self._operation("winget")
 
     def _popup(self, title: str):
-        dialog = self.tk.Toplevel(self.root, bg=_BG, padx=self.px(20), pady=self.px(18))
+        dialog = self.tk.Toplevel(self.root, bg=self.colors.surface, padx=self.px(20), pady=self.px(18))
         dialog.withdraw()
         dialog.title(title)
         dialog.transient(self.root)
@@ -919,7 +967,7 @@ class AutoClipWindow:
         y = self.root.winfo_rooty() + (self.root.winfo_height() - dialog.winfo_reqheight()) // 2
         dialog.geometry(f"+{x}+{y}")
         dialog.deiconify()
-        _set_dark_titlebar(dialog)
+        _set_titlebar(dialog, self.config.ui.theme == "dark")
         dialog.grab_set()
         dialog.focus_set()
 
@@ -946,12 +994,13 @@ class AutoClipWindow:
 
     def _diagnostic_dialog(self, report: str) -> None:
         dialog = self._popup("AutoClip 诊断")
-        text = self.tk.Text(dialog, width=58, height=18, wrap="word", bg=_PANEL, fg=_TEXT,
+        p = self.colors
+        text = self.tk.Text(dialog, width=58, height=18, wrap="word", bg=p.canvas, fg=p.body,
                             font=(_FONT, 10), relief="flat", borderwidth=0, padx=self.px(16), pady=self.px(12),
-                            highlightbackground=_BORDER, highlightcolor=_BORDER, highlightthickness=1,
-                            selectbackground=_SELECTION, selectforeground=_TEXT, inactiveselectbackground=_SELECTION,
-                            spacing3=self.px(5), insertbackground=_TEXT)
-        text.tag_configure("section", foreground=_ACCENT, font=(_FONT, 10, "bold"))
+                            highlightbackground=p.border, highlightcolor=p.border, highlightthickness=1,
+                            selectbackground=p.selection, selectforeground=p.primary, inactiveselectbackground=p.selection,
+                            spacing3=self.px(5), insertbackground=p.primary)
+        text.tag_configure("section", foreground=p.primary, font=(_FONT, 10, "bold"))
         for line in report.splitlines(keepends=True):
             text.insert("end", line, "section" if line.strip() in {"连接状态", "录像与存储"} else "")
         text.configure(state="disabled")
@@ -990,6 +1039,7 @@ class AutoClipWindow:
         folder = tk.StringVar(dialog, str(output.output_dir))
         delete = tk.BooleanVar(dialog, output.delete_raw_replay_after_trim)
         logon = tk.BooleanVar(dialog, startup == "enabled")
+        tray_icon = tk.BooleanVar(dialog, self.config.ui.tray_icon)
         px = self.px
         for i, label in enumerate(("普通模式击杀门槛", "搭档模式击杀门槛", "剪辑方式", "画面冻结提示音",
                                    "手工现包快捷键", "高光保存目录")):
@@ -1008,14 +1058,19 @@ class AutoClipWindow:
                 folder.set(selected)
 
         ttk.Button(dialog, text="浏览…", command=browse).grid(row=5, column=2, padx=(px(8), 0))
-        tk.Frame(dialog, bg=_BORDER, height=1).grid(row=6, column=0, columnspan=3, sticky="ew", pady=px(12))
+        ttk.Frame(dialog, style="Rule.TFrame", height=1).grid(row=6, column=0, columnspan=3, sticky="ew", pady=px(12))
         for i, (label, variable) in enumerate((("剪辑并验证成功后删除 OBS 原片", delete),
                                                ("登录 Windows 时自动启动后台服务", logon)), start=7):
             check = ttk.Checkbutton(dialog, text=label, variable=variable, cursor="hand2")
             check.grid(row=i, column=0, columnspan=3, sticky="w", pady=px(4))
         if startup not in {"missing", "disabled", "enabled"}:
             check.configure(state="disabled", text="登录启动项不可用，请检查 Windows 任务计划程序", cursor="")
-        error = ttk.Label(dialog, foreground="#FFAC94")
+        tray = ttk.Checkbutton(dialog, text="启用系统托盘图标（关闭窗口时最小化到托盘）", variable=tray_icon,
+                               cursor="hand2")
+        tray.grid(row=9, column=0, columnspan=3, sticky="w", pady=px(4))
+        if sys.platform != "win32":
+            tray.configure(state="disabled", cursor="")
+        error = ttk.Label(dialog, foreground=self.colors.error)
 
         def save() -> None:
             try:
@@ -1024,159 +1079,219 @@ class AutoClipWindow:
                     raise ValueError
             except ValueError:
                 error.configure(text="请填写正整数击杀门槛和高光保存目录。")
-                error.grid(row=9, column=0, columnspan=3, sticky="w", pady=px(5))
+                error.grid(row=10, column=0, columnspan=3, sticky="w", pady=px(5))
                 return
             options = dict(kills=values[0], wingman=values[1], mode=next(k for k in modes if modes[k] == mode.get()),
                            frozen_frame_sound=next(k for k in sounds if sounds[k] == sound.get()),
                            manual_save_key=next(k for k in keys if keys[k] == key.get()),
-                           delete=delete.get(), folder=folder.get())
+                           delete=delete.get(), folder=folder.get(), tray_icon=tray_icon.get())
             change = logon.get() if logon.get() != (startup == "enabled") else None
             dialog.destroy()
             self._operation(("save-preferences", (options, change)))
 
-        ttk.Button(dialog, text="取消", command=dialog.destroy).grid(row=10, column=1, sticky="e", pady=(px(16), 0))
-        ttk.Button(dialog, text="保存", style="Primary.TButton", command=save).grid(row=10, column=2, pady=(px(16), 0))
+        ttk.Button(dialog, text="取消", command=dialog.destroy).grid(row=11, column=1, sticky="e", pady=(px(16), 0))
+        ttk.Button(dialog, text="保存", style="Primary.TButton", command=save).grid(row=11, column=2, pady=(px(16), 0))
         self._show_dialog(dialog)
 
-    def _styles(self) -> None:
-        px = self.px
-        style = self.ttk.Style(self.root)
-        style.theme_use("clam")
-        style.configure(".", background=_BG, foreground=_TEXT, font=(_FONT, 10), bordercolor=_BORDER,
-                        darkcolor=_BORDER, lightcolor=_BORDER, selectbackground=_SELECTION, selectforeground=_TEXT)
-        style.map(".", background=[("active", _BG), ("disabled", _BG)], foreground=[("disabled", _MUTED)],
-                  selectbackground=[("!focus", _SELECTION)], selectforeground=[("!focus", _TEXT)])
-        style.configure("Title.TLabel", font=(_FONT, 16, "bold"))
-        style.configure("Section.TLabel", font=(_FONT, 11, "bold"))
-        style.configure("CardTitle.TLabel", background=_PANEL, foreground=_MUTED, font=(_FONT, 9))
-        style.configure("CardValue.TLabel", background=_PANEL, foreground=_TEXT, font=(_FONT, 12, "bold"))
-        style.configure("CardSub.TLabel", background=_PANEL, foreground=_MUTED, font=(_FONT, 9))
-        style.configure("Queue.TLabel", background=_PANEL, foreground=_ACCENT, font=(_FONT, 9))
-        style.configure("QueueDeferred.TLabel", background=_PANEL, foreground="#F6C276", font=(_FONT, 9))
+    def _theme_label(self) -> str:
+        return "切换浅色主题" if self.config.ui.theme == "dark" else "切换深色主题"
 
-        style.configure("TButton", width=0, relief="flat", borderwidth=1, padding=(px(12), px(6)), font=(_FONT, 9))
-        for name, bg, fg, hover, pressed in (
-            ("TButton", "#283346", _TEXT, "#35455D", "#202C3E"),
-            ("Primary.TButton", "#2966DA", "#FFFFFF", "#3778EA", "#2157BB"),
-            ("Menu.TButton", _FIELD, _TEXT, "#304563", _SELECTION),
-            ("Compact.TButton", "#1F3B5D", "#A4D2FF", "#2D5686", "#254870"),
+    def _toggle_theme(self) -> None:
+        self._operation(("theme", "light" if self.config.ui.theme == "dark" else "dark"))
+
+    def _apply_config(self, config: AppConfig) -> None:
+        previous = self.config.ui
+        self.config = config
+        self._last_json_state = None
+        if previous.theme != config.ui.theme:
+            self.colors = _PALETTES[config.ui.theme]
+            self.root.configure(bg=self.colors.canvas)
+            self._styles()
+            self.theme_button.configure(text=self._theme_label())
+            self.settings_menu.configure(bg=self.colors.surface, highlightbackground=self.colors.line)
+            self._paint_status()
+            _set_titlebar(self.root, config.ui.theme == "dark")
+        if previous.tray_icon != config.ui.tray_icon:
+            self._sync_tray()
+
+    def _styles(self) -> None:
+        px, p = self.px, self.colors
+        style = self.ttk.Style(self.root)
+        style.configure(".", background=p.surface, foreground=p.primary, font=(_FONT, 10),
+                        bordercolor=p.border, darkcolor=p.surface, lightcolor=p.surface,
+                        selectbackground=p.selection, selectforeground=p.primary, focuscolor=p.secondary)
+        style.map(".", background=[("active", p.surface), ("disabled", p.surface)],
+                  foreground=[("disabled", p.muted)], selectbackground=[("!focus", p.selection)],
+                  selectforeground=[("!focus", p.primary)])
+        style.configure("TFrame", background=p.canvas)
+        style.configure("Rule.TFrame", background=p.line)
+        style.configure("Title.TLabel", background=p.canvas, font=(_FONT, 17, "bold"))
+        style.configure("Section.TLabel", background=p.canvas, font=(_FONT, 12, "bold"))
+        style.configure("Status.TLabel", background=p.canvas, foreground=p.secondary, font=(_FONT, 9))
+        style.configure("Value.TLabel", background=p.canvas, foreground=p.primary, font=(_FONT, 13, "bold"))
+        style.configure("Queue.TLabel", background=p.canvas, foreground=p.amber, font=(_FONT, 9))
+        style.configure("Alert.TLabel", background=p.stripe, foreground=p.amber, font=(_FONT, 9))
+
+        # Clam skips the outline for flat relief. Matching both bevel colors to the face leaves a 1px edge.
+        style.configure("TButton", width=0, borderwidth=1, padding=(px(12), px(5)), font=(_FONT, 9))
+        for name, bg, fg, border, hover, pressed in (
+            ("TButton", p.surface, p.primary, p.border, p.hover, p.selection),
+            ("Flat.TButton", p.canvas, p.body, None, p.hover, p.selection),
+            ("Menu.TButton", p.surface, p.primary, None, p.hover, p.selection),
+            ("Outline.TButton", p.canvas, p.body, p.border, p.hover, p.selection),
+            ("Primary.TButton", p.primary, p.canvas, None, p.body, p.secondary),
+            ("Danger.TButton", "#C63029", "#FFFFFF", None, "#D53932", "#A42621"),
+            ("Compact.TButton", p.canvas, p.amber, p.border, p.hover, p.selection),
+            ("Stripe.Compact.TButton", p.stripe, p.amber, p.border, p.hover, p.selection),
+            ("Hover.Compact.TButton", p.hover, p.amber, p.border, p.hover, p.selection),
+            ("Selected.Compact.TButton", p.selection, p.amber, p.border, p.hover, p.selection),
         ):
-            colors = [("disabled", "#242F40"), ("pressed", pressed), ("active", hover)]
-            style.configure(name, background=bg, foreground=fg, bordercolor=bg, lightcolor=bg, darkcolor=bg)
-            style.map(name, background=colors, lightcolor=colors, darkcolor=colors,
-                      bordercolor=[("focus", _ACCENT), *colors], foreground=[("disabled", "#93A3BB")])
+            colors = [("disabled", bg if border else p.stripe), ("pressed", pressed), ("active", hover)]
+            outline = [("focus", p.secondary), ("active", p.secondary)] if border else colors
+            style.configure(name, background=bg, foreground=fg, bordercolor=border or bg, lightcolor=bg, darkcolor=bg,
+                            relief="raised" if border else "flat")
+            style.map(name, background=colors, lightcolor=colors, darkcolor=colors, bordercolor=outline,
+                      foreground=[("disabled", p.muted)])
         style.configure("Menu.TButton", anchor="w", padding=(px(12), px(7)))
-        style.configure("Compact.TButton", font=(_FONT, 9, "bold"), padding=0, bordercolor="#355D89")
+        style.configure("Compact.TButton", padding=0)
+        for name in ("Primary.TButton", "Danger.TButton"):
+            style.configure(name, font=(_FONT, 9, "bold"), padding=(px(14), px(6)))
 
         for control in ("TEntry", "TSpinbox", "TCombobox"):
-            style.configure(control, fieldbackground=_FIELD, background=_FIELD, foreground=_TEXT, insertcolor=_TEXT,
-                            bordercolor="#3B4960", lightcolor=_FIELD, darkcolor=_FIELD, arrowcolor=_TEXT,
-                            arrowsize=px(15), padding=(px(8), px(5)))
-            style.map(control, fieldbackground=[("readonly", _FIELD)], foreground=[("readonly", _TEXT)],
-                      background=[("active", "#36465C"), ("readonly", _FIELD)],
-                      lightcolor=[("focus", _FIELD)], darkcolor=[("focus", _FIELD)],
-                      bordercolor=[("focus", _ACCENT), ("active", "#56749A")])
-        style.configure("ComboboxPopdownFrame", background=_BORDER, bordercolor=_BORDER, relief="flat")
+            style.configure(control, fieldbackground=p.canvas, background=p.canvas, foreground=p.primary,
+                            insertcolor=p.primary, bordercolor=p.border, lightcolor=p.canvas, darkcolor=p.canvas,
+                            arrowcolor=p.primary, arrowsize=px(15), padding=(px(8), px(5)))
+            style.map(control, fieldbackground=[("readonly", p.canvas)], foreground=[("readonly", p.primary)],
+                      background=[("active", p.hover), ("readonly", p.canvas)],
+                      lightcolor=[("focus", p.canvas)], darkcolor=[("focus", p.canvas)],
+                      bordercolor=[("focus", p.secondary), ("active", p.secondary)])
+        style.configure("ComboboxPopdownFrame", background=p.border, bordercolor=p.border, relief="flat")
         # The dropdown itself is a classic Tk Listbox, outside the ttk style.
-        for option, value in (("background", _FIELD), ("foreground", _TEXT), ("selectBackground", _SELECTION),
-                              ("selectForeground", _TEXT), ("font", (_FONT, 10)), ("borderWidth", 0)):
+        for option, value in (("background", p.canvas), ("foreground", p.body), ("selectBackground", p.selection),
+                              ("selectForeground", p.primary), ("font", (_FONT, 10)), ("borderWidth", 0)):
             self.root.option_add(f"*TCombobox*Listbox.{option}", value)
-        style.configure("TCheckbutton", indicatorbackground=_FIELD, indicatormargin=(0, 0, px(8), 0))
-        style.map("TCheckbutton", indicatorbackground=[("disabled", _BORDER), ("selected", "#2966DA"),
-                                                      ("active", "#38557A")], foreground=[("disabled", _MUTED),
-                                                                                         ("active", _ACCENT)])
+        style.configure("TCheckbutton", indicatorbackground=p.canvas, indicatorforeground=p.canvas,
+                        upperbordercolor=p.border, lowerbordercolor=p.border, indicatormargin=(0, 0, px(8), 0))
+        style.map("TCheckbutton", indicatorbackground=[("disabled", p.border), ("selected", p.primary),
+                                                       ("active", p.hover)], foreground=[("disabled", p.muted),
+                                                                                         ("active", p.primary)])
 
-        style.layout("Treeview", [("Treeview.treearea", {"sticky": "nswe"})])
-        style.configure("Treeview", background=_PANEL, fieldbackground=_PANEL, foreground="#DBE5F2",
+        style.configure("Treeview", background=p.canvas, fieldbackground=p.canvas, foreground=p.body,
                         font=(_FONT, 10), rowheight=px(42), borderwidth=0, relief="flat")
-        style.map("Treeview", background=[("selected", _SELECTION)], foreground=[("selected", "#FFFFFF")])
-        style.configure("Treeview.Heading", background=_FIELD, foreground=_MUTED, bordercolor=_FIELD,
-                        lightcolor=_FIELD, darkcolor=_FIELD, font=(_FONT, 9, "bold"), relief="flat",
-                        borderwidth=0, padding=(px(3), px(8)))
-        style.map("Treeview.Heading", background=[("active", "#283447")])
-        style.layout("Vertical.TScrollbar", [("Vertical.Scrollbar.trough", {"sticky": "ns",
-                     "children": [("Vertical.Scrollbar.thumb", {"sticky": "nswe"})]})])
-        style.configure("Vertical.TScrollbar", arrowsize=px(10), background="#45536A", troughcolor=_PANEL,
-                        bordercolor=_PANEL, lightcolor="#45536A", darkcolor="#45536A", relief="flat", borderwidth=0)
-        style.map("Vertical.TScrollbar", background=[("pressed", _ACCENT), ("active", "#687E9E")])
+        style.map("Treeview", background=[("selected", p.selection)], foreground=[("selected", p.primary)])
+        style.configure("Treeview.Heading", background=p.canvas, foreground=p.muted, font=(_FONT, 9),
+                        padding=(px(3), px(8)))
+        self._heading_line.put(p.line, to=(0, 0, 1, 1))
+        style.configure("Vertical.TScrollbar", arrowsize=px(9), background=p.thumb, troughcolor=p.canvas,
+                        bordercolor=p.thumb, lightcolor=p.thumb, darkcolor=p.thumb, relief="flat",
+                        borderwidth=0, gripcount=0)
+        style.map("Vertical.TScrollbar", background=[("pressed", p.secondary), ("active", p.border)])
+
+    def _paint_status(self) -> None:
+        self.table.tag_configure("hover", background=self.colors.hover)
+        self.table.tag_configure("stripe", background=self.colors.stripe)
+        self._paint_dots()
+
+    def _paint_dots(self) -> None:
+        for dot, role in zip(self._dots, self._dot_roles):
+            dot.configure(foreground=getattr(self.colors, role))
 
     def _build(self) -> None:
         tk, ttk, px = self.tk, self.ttk, self.px
+        style = ttk.Style(self.root)
+        style.theme_use("clam")
+        # One stretchable pixel under each heading stays aligned during column resizing.
+        self._heading_line = tk.PhotoImage(master=self.root, width=1, height=1)
+        style.element_create("Heading.rule", "image", self._heading_line, sticky="ew")
+        style.layout("Treeview.Heading", [
+            ("Treeheading.cell", {"sticky": "nswe"}),
+            ("Heading.rule", {"side": "bottom", "sticky": "ew"}),
+            ("Treeheading.padding", {"sticky": "nswe", "children": [("Treeheading.text", {"sticky": "we"})]}),
+        ])
+        style.layout("Treeview", [("Treeview.treearea", {"sticky": "nswe"})])
+        style.layout("Vertical.TScrollbar", [("Vertical.Scrollbar.trough", {"sticky": "ns",
+                     "children": [("Vertical.Scrollbar.thumb", {"sticky": "nswe"})]})])
         self._styles()
-        root_frame = ttk.Frame(self.root, padding=px(18))
-        root_frame.grid(row=0, column=0, sticky="nsew")
-        self.root.grid_rowconfigure(0, weight=1)
-        self.root.grid_columnconfigure(0, weight=1)
-        root_frame.grid_columnconfigure(0, weight=1)
-        root_frame.grid_rowconfigure(4, weight=1)
-
-        header = ttk.Frame(root_frame)
-        header.grid(row=0, column=0, sticky="ew")
+        root = self.root
+        root.grid_columnconfigure(0, weight=1)
+        root.grid_rowconfigure(6, weight=1)
+        margin = px(24)
+        header = ttk.Frame(root)
+        header.grid(row=0, column=0, sticky="ew", padx=margin, pady=px(15))
         header.grid_columnconfigure(0, weight=1)
-        ttk.Label(header, text="CS2 高光自动回放", style="Title.TLabel").grid(row=0, column=0, sticky="w")
-        self.service_button = ttk.Button(header, style="Primary.TButton", command=self._toggle_service)
-        self.settings_button = ttk.Button(header, text="设置  ▾", cursor="hand2", command=self._toggle_settings)
-        self.service_button.grid(row=0, column=1)
-        ttk.Button(header, text="录像目录", cursor="hand2", command=lambda: self.worker.command("open-folder")).grid(
-            row=0, column=2, padx=px(7))
-        ttk.Button(header, text="刷新", cursor="hand2", command=self._refresh_now).grid(row=0, column=3)
-        self.settings_button.grid(row=0, column=4, padx=(px(7), 0))
+        ttk.Label(header, text="AutoClip", style="Title.TLabel").grid(row=0, column=0, sticky="w")
+        ttk.Button(header, text="刷新", style="Flat.TButton", cursor="hand2",
+                   command=self._refresh_now).grid(row=0, column=1)
+        ttk.Button(header, text="录像目录", style="Flat.TButton", cursor="hand2",
+                   command=lambda: self.worker.command("open-folder")).grid(row=0, column=2)
+        self.settings_button = ttk.Button(header, text="设置", style="Flat.TButton", cursor="hand2",
+                                          command=self._toggle_settings)
+        self.settings_button.grid(row=0, column=3)
+        ttk.Frame(header, style="Rule.TFrame", width=1, height=px(20)).grid(row=0, column=4, padx=(px(6), px(18)))
+        self.service_button = ttk.Button(header, command=self._toggle_service)
+        self.service_button.grid(row=0, column=5)
         self._build_settings()
+        ttk.Frame(root, style="Rule.TFrame", height=1).grid(row=1, column=0, sticky="ew")
 
-        self.alert = tk.Label(root_frame, bg="#332A21", fg="#FFCE8B", font=(_FONT, 9), anchor="w",
-                              justify="left", wraplength=px(700), padx=px(12), pady=px(6))
-        self.alert.grid(row=1, column=0, sticky="ew", pady=(px(12), 0))
+        self.alert = ttk.Label(root, style="Alert.TLabel", anchor="w", justify="left", wraplength=px(700),
+                               padding=(margin, px(6)))
+        self.alert.grid(row=2, column=0, sticky="ew")
         self.alert.grid_remove()
         self.alert.bind("<Button-1>", self._dismiss_error)
 
-        cards = ttk.Frame(root_frame)
-        cards.grid(row=2, column=0, sticky="ew", pady=(px(16), px(14)))
+        strip = ttk.Frame(root)
+        strip.grid(row=3, column=0, sticky="ew", pady=px(20))
         self.service_queue_var = tk.StringVar()
-        self._card_dots = []
-        self._card_subs = []
-        card_data = (("后台服务", self.service_value_var, self.service_sub_var),
-                     ("OBS 回放缓存", self.obs_value_var, self.obs_sub_var),
-                     ("当前对局", self.cs2_value_var, self.cs2_sub_var))
-        for column, (title, value, sub) in enumerate(card_data):
-            cards.grid_columnconfigure(column, weight=1, uniform="cards")
-            card = tk.Frame(cards, bg=_PANEL, highlightthickness=1, highlightbackground=_BORDER,
-                            padx=px(14), pady=px(12))
-            card.grid(row=0, column=column, sticky="nsew", padx=(0 if column == 0 else px(5), px(5) if column < 2 else 0))
-            card.grid_columnconfigure(0, weight=1)
-            ttk.Label(card, text=title, style="CardTitle.TLabel").grid(row=0, column=0, sticky="w")
-            dot = ttk.Label(card, text="●", style="CardTitle.TLabel", foreground="#65748B")
-            dot.grid(row=0, column=1, sticky="e")
-            self._card_dots.append(dot)
-            value_label = ttk.Label(card, textvariable=value, style="CardValue.TLabel", justify="left")
-            value_label.grid(row=1, column=0, columnspan=2, sticky="w", pady=(px(5), 0))
-            sub_label = ttk.Label(card, textvariable=sub, style="CardSub.TLabel", justify="left")
+        self._dots = []
+        self._sublines = []
+        metrics = (("后台服务", self.service_value_var, self.service_sub_var),
+                   ("OBS 回放缓存", self.obs_value_var, self.obs_sub_var),
+                   ("当前对局", self.cs2_value_var, self.cs2_sub_var))
+        for index, (title, value, sub) in enumerate(metrics):
+            column = index * 2
+            strip.grid_columnconfigure(column, weight=1, uniform="metrics")
+            if index:
+                ttk.Frame(strip, style="Rule.TFrame", width=1).grid(row=0, column=column - 1, sticky="ns")
+            metric = ttk.Frame(strip)
+            metric.grid(row=0, column=column, sticky="nsew", padx=margin)
+            metric.grid_columnconfigure(1, weight=1)
+            dot = ttk.Label(metric, text="■", style="Status.TLabel")
+            dot.grid(row=0, column=0, sticky="w", padx=(0, px(6)))
+            self._dots.append(dot)
+            ttk.Label(metric, text=title, style="Status.TLabel").grid(row=0, column=1, sticky="w")
+            value_label = ttk.Label(metric, textvariable=value, style="Value.TLabel", justify="left")
+            value_label.grid(row=1, column=0, columnspan=2, sticky="w", pady=(px(6), 0))
+            sub_label = ttk.Label(metric, textvariable=sub, style="Status.TLabel", justify="left")
             sub_label.grid(row=2, column=0, columnspan=2, sticky="w", pady=(px(4), 0))
-            self._card_subs.append((sub_label, sub))
-            card_labels = [value_label, sub_label]
-            if column == 0:
-                self.service_queue_label = ttk.Label(card, textvariable=self.service_queue_var,
+            self._sublines.append((sub_label, sub))
+            labels = [value_label, sub_label]
+            if index == 0:
+                self.service_queue_label = ttk.Label(metric, textvariable=self.service_queue_var,
                                                      style="Queue.TLabel", justify="left")
                 self.service_queue_label.grid(row=3, column=0, columnspan=2, sticky="w", pady=(px(3), 0))
                 self.service_queue_label.grid_remove()
-                card_labels.append(self.service_queue_label)
+                labels.append(self.service_queue_label)
 
-            def resize_labels(event, labels=tuple(card_labels)):
+            def resize_labels(event, labels=tuple(labels)):
                 for label in labels:
-                    label.configure(wraplength=max(px(120), event.width - px(30)))
+                    label.configure(wraplength=max(px(120), event.width))
 
-            card.bind("<Configure>", resize_labels)
+            metric.bind("<Configure>", resize_labels)
+        ttk.Frame(root, style="Rule.TFrame", height=1).grid(row=4, column=0, sticky="ew")
 
-        section = ttk.Frame(root_frame)
-        section.grid(row=3, column=0, sticky="ew", pady=(0, px(8)))
+        section = ttk.Frame(root)
+        section.grid(row=5, column=0, sticky="ew", padx=margin, pady=(px(17), px(6)))
         section.grid_columnconfigure(0, weight=1)
         ttk.Label(section, textvariable=self.count_var, style="Section.TLabel").grid(row=0, column=0, sticky="w")
-        self.play_button = ttk.Button(section, text="播放选中", command=self._open_selected, state="disabled")
-        self.play_button.grid(row=0, column=1, padx=(0, px(7)))
-        self.locate_button = ttk.Button(section, text="定位文件", command=self._locate_selected, state="disabled")
+        self.play_button = ttk.Button(section, text="播放选中", style="Outline.TButton",
+                                      command=self._open_selected, state="disabled")
+        self.play_button.grid(row=0, column=1, padx=(0, px(8)))
+        self.locate_button = ttk.Button(section, text="定位文件", style="Outline.TButton",
+                                        command=self._locate_selected, state="disabled")
         self.locate_button.grid(row=0, column=2)
 
-        self.table_frame = tk.Frame(root_frame, bg=_PANEL, highlightthickness=1, highlightbackground=_BORDER)
-        self.table_frame.grid(row=4, column=0, sticky="nsew")
+        self.table_frame = ttk.Frame(root)
+        self.table_frame.grid(row=6, column=0, sticky="nsew", padx=margin, pady=(0, px(12)))
         self.table_frame.grid_rowconfigure(0, weight=1)
         self.table_frame.grid_columnconfigure(0, weight=1)
         columns = ("time", "map_round", "reason", "duration", "action")
@@ -1190,8 +1305,9 @@ class AutoClipWindow:
         ):
             self.table.heading(column, text=heading, anchor=anchor)
             self.table.column(column, width=px(width), minwidth=px(minimum), anchor=anchor, stretch=stretch)
-        self.table.grid(row=0, column=0, sticky="nsew", padx=(px(10), 0), pady=px(8))
-        self.table.tag_configure("hover", background="#232E40")
+        self.table.grid(row=0, column=0, sticky="nsew")
+        self._paint_status()
+        self.table.bind("<<TreeviewSelect>>", self._style_actions)
         self.table.bind("<Configure>", self._fit_table_columns)
         self.table.bind("<ButtonRelease-1>", self._position_actions)
         self.table.bind("<B1-Motion>", self._position_actions)
@@ -1200,7 +1316,7 @@ class AutoClipWindow:
         self.table.bind("<Double-1>", self._double_click_row)
         self.table.bind("<Return>", lambda _: self._open_selected())
         scroll = ttk.Scrollbar(self.table_frame, orient="vertical", command=self.table.yview)
-        scroll.grid(row=0, column=1, sticky="ns", padx=(0, px(4)), pady=px(8))
+        scroll.grid(row=0, column=1, sticky="ns", padx=(px(5), 0))
 
         def scrolled(first, last):
             scroll.set(first, last)
@@ -1208,7 +1324,7 @@ class AutoClipWindow:
             self._position_actions()
 
         self.table.configure(yscrollcommand=scrolled)
-        self.empty_label = ttk.Label(self.table_frame, text="暂无高光录像", style="CardSub.TLabel")
+        self.empty_label = ttk.Label(self.table_frame, text="暂无高光录像", style="Status.TLabel")
         self.empty_label.place(relx=0.5, rely=0.5, anchor="center")
 
     def _fit_table_columns(self, _event: Any = None) -> None:
@@ -1225,10 +1341,23 @@ class AutoClipWindow:
         if iid == self._hover_row:
             return
         if self._hover_row and self.table.exists(self._hover_row):
-            self.table.item(self._hover_row, tags=())
+            tags = ("stripe",) if self.table.index(self._hover_row) % 2 else ()
+            self.table.item(self._hover_row, tags=tags)
         if iid:
             self.table.item(iid, tags=("hover",))
         self._hover_row = iid
+        self._style_actions()
+
+    def _style_actions(self, _event=None) -> None:
+        selection = self.table.selection()
+        for iid, button in self._compact_buttons.items():
+            if iid in selection:
+                prefix = "Selected."
+            elif iid == self._hover_row:
+                prefix = "Hover."
+            else:
+                prefix = "Stripe." if self.table.tag_has("stripe", iid) else ""
+            button.configure(style=prefix + "Compact.TButton")
 
     def _position_actions(self, _event=None) -> None:
         # Treeview 8.6 has no per-cell widgets. Its scroll callback covers
@@ -1274,9 +1403,78 @@ class AutoClipWindow:
         if filename := self._selected():
             self.worker.command(("locate", filename))
 
+    def _sync_tray(self) -> None:
+        if not self.config.ui.tray_icon or sys.platform != "win32":
+            self._remove_tray()
+        elif self._tray is None:
+            try:
+                # Re-entering Tcl from a ctypes window procedure corrupts Tk's thread state.
+                # Queue the action and let the worker post a virtual event to the Tk loop.
+                self._tray = WindowsTray(self._icon_file, lambda action: self.worker.command(("tray", action)))
+                self.worker.wake_ui = self._wake_ui
+            except OSError:
+                self._tray_unavailable()
+            self._update_controls()
+
+    def _remove_tray(self) -> None:
+        self.worker.wake_ui = None
+        if self._tray is not None:
+            self._tray.close()
+            self._tray = None
+            if not self._destroyed and self.root.state() == "withdrawn":
+                self._restore()
+
+    def _tray_unavailable(self) -> None:
+        self._remove_tray()
+        self._error = "系统托盘不可用，关闭窗口将退出控制台。"
+
+    def _wake_ui(self) -> None:
+        try:
+            self.root.event_generate("<<TrayWake>>", when="tail")
+        except (RuntimeError, self.tk.TclError):
+            # The event loop can already have exited during shutdown.
+            pass
+
+    def _tray_wake(self, _event) -> None:
+        if not self._destroyed:
+            if self._after is not None:
+                self.root.after_cancel(self._after)
+            self._drain()
+
+    def _tray_action(self, action: str) -> None:
+        if self._destroyed or self._tray is None:
+            return
+        if action == "show":
+            self._restore()
+        elif (action, self._daemon_state) in {("start", "absent"), ("stop", "running")}:
+            self._toggle_service()
+        elif action == "exit":
+            self.close()
+        elif action == "unavailable":
+            self._tray_unavailable()
+            self._update_controls()
+
+    def _request_close(self) -> None:
+        if self._tray is None:
+            self.close()
+        else:
+            self._pause()
+            self.root.withdraw()
+
+    def _restore(self) -> None:
+        if self.root.state() in {"iconic", "withdrawn"}:
+            self.root.deiconify()
+        self._resume()
+        target = self.root.grab_current() or self.root
+        target.lift()
+        target.focus_force()
+
     def _on_unmap(self, event: Any) -> None:
         if event.widget is not self.root or self._destroyed:
             return
+        self._pause()
+
+    def _pause(self) -> None:
         self.worker.set_visible(False)
         if self._after is not None:
             self.root.after_cancel(self._after)
@@ -1312,11 +1510,14 @@ class AutoClipWindow:
 
     def _drain(self) -> None:
         self._after = None
-        if self._destroyed or self.worker.paused.is_set():
+        if self._destroyed:
             return
         try:
-            while True:
-                kind, value = self.events.get_nowait()
+            while not self._destroyed:
+                if self._deferred and not self.worker.paused.is_set():
+                    kind, value = self._deferred.pop(0)
+                else:
+                    kind, value = self.events.get_nowait()
                 if kind == "snapshot":
                     snapshot = self.worker.take_snapshot()
                     if snapshot is not None:
@@ -1328,14 +1529,17 @@ class AutoClipWindow:
                     else:
                         self._operations = max(0, self._operations - 1)
                 elif kind == "config":
-                    self.config = value
-                    self._last_json_state = None
+                    self._apply_config(value)
+                elif kind == "tray":
+                    self._tray_action(value)
                 elif kind == "sound-note":
                     self._error = value
                     self._update_controls()
                 elif kind == "message":
                     self._error = f"操作失败  ·  {value[1]}"
                     self._update_controls()
+                elif self.worker.paused.is_set():
+                    self._deferred.append((kind, value))
                 else:
                     self._dialog(kind, value)
         except queue.Empty:
@@ -1349,11 +1553,17 @@ class AutoClipWindow:
         self._update_controls()
 
     def _update_controls(self) -> None:
+        if self._tray is not None:
+            try:
+                self._tray.update(self._daemon_state, self._attention, bool(self._switching))
+            except OSError:
+                self._tray_unavailable()
         label = self._switching or {
-            "running": "停止服务", "absent": "启动服务", "stopping": "停止中…", "initial": "检测中…",
+            "running": "● 停止服务", "absent": "启动服务", "stopping": "停止中…", "initial": "检测中…",
         }.get(self._daemon_state, "状态未知")
         enabled = not self._switching and self._daemon_state in {"absent", "running"}
         self.service_button.configure(text=label, state="normal" if enabled else "disabled",
+                                      style="Danger.TButton" if self._daemon_state == "running" else "Primary.TButton",
                                       cursor="hand2" if enabled else "")
         if alert := self._error or self._warning:
             self.alert.configure(text=alert + "    ×" if self._error else alert,
@@ -1380,15 +1590,16 @@ class AutoClipWindow:
         if online and status.get("degraded"):
             self._warning = ("有录像暂时无法归档，正在自动重试。" if status.get("archive_errors")
                              else "部分任务异常，请在设置中运行诊断。")
-        self._update_controls()
-
         if online:
             uptime = _format_uptime_cn(status.get("uptime_sec"))
             self.service_value_var.set(f"已运行 {uptime}" if uptime else "运行中")
             saved = _integer(status.get("saved_clips", status.get("saved_clips_session")))
             if status.get("capture_only"):
                 saved = _integer(status.get("capture_counts", {}).get("CAPTURED"))
-            self.service_sub_var.set(f"本次已保存 {saved} 段" if saved is not None else "")
+            saved_text = f"本次已保存 {saved} 段" if saved is not None else ""
+            if status.get("capture_only"):
+                saved_text = " · ".join(filter(None, ("仅在 OBS 端保存", saved_text)))
+            self.service_sub_var.set(saved_text)
         else:
             self.service_value_var.set({"absent": "已停止", "stopping": "停止中…"}.get(daemon, "状态未知"))
             self.service_sub_var.set("")
@@ -1396,9 +1607,6 @@ class AutoClipWindow:
         self.service_queue_var.set(pending_text)
         if pending_text:
             self.service_queue_label.grid()
-            self.service_queue_label.configure(
-                style="QueueDeferred.TLabel" if status.get("clip_deferred") and not status.get("clip_processing")
-                else "Queue.TLabel")
         else:
             self.service_queue_label.grid_remove()
 
@@ -1407,7 +1615,7 @@ class AutoClipWindow:
             self.obs_sub_var.set("")
         elif obs_connected and replay_active:
             self.obs_value_var.set("缓存已就绪")
-            self.obs_sub_var.set(f"最多保留 {self.config.obs.replay_buffer_seconds:g} 秒")
+            self.obs_sub_var.set(f"{self.config.obs.replay_buffer_seconds:g} 秒缓存")
         elif obs_connected:
             self.obs_value_var.set({"starting": "缓存启动中", "interrupted": "缓存已中断"}.get(
                 buffer_state(status), "缓存未开"))
@@ -1448,15 +1656,16 @@ class AutoClipWindow:
             self.cs2_value_var.set("暂无对局")
             self.cs2_sub_var.set("等待新的对局信息" if online and activity == "stale" else "")
 
-        neutral, ready, attention = "#63718A", "#48CFA1", "#F5B85E"
-        colors = (
-            attention if self._warning else ready if online else neutral,
-            ready if online and obs_connected and replay_active else attention if online else neutral,
-            _ACCENT if online and activity == "current" else neutral,
+        obs_ready = online and obs_connected and replay_active
+        self._attention = bool(self._warning or pending_text or not obs_ready or status.get("ready") is False)
+        self._update_controls()
+        self._dot_roles = (
+            "amber" if self._warning else "ready" if online else "muted",
+            "ready" if obs_ready else "amber" if online else "muted",
+            "primary" if online and activity == "current" else "muted",
         )
-        for dot, color in zip(self._card_dots, colors):
-            dot.configure(foreground=color)
-        for label, value in self._card_subs:
+        self._paint_dots()
+        for label, value in self._sublines:
             if value.get():
                 label.grid()
             else:
@@ -1505,6 +1714,8 @@ class AutoClipWindow:
                 self.table.move(iid, "", position)
             else:
                 self.table.insert("", position, iid=iid, values=values)
+            tags = ("stripe",) if position % 2 else ()
+            self.table.item(iid, tags=("hover",) if iid == self._hover_row else tags)
             self.row_file[iid] = filename
             self._set_action(iid, action, busy)
         for iid in existing - used:
@@ -1518,6 +1729,7 @@ class AutoClipWindow:
                     self.table.selection_set(iid)
                     self.table.focus(iid)
                     break
+        self._style_actions()
 
     def _finish_close(self) -> None:
         if not self._destroyed:
@@ -1534,6 +1746,7 @@ class AutoClipWindow:
         if self._destroyed:
             return
         self._destroyed = True
+        self._remove_tray()
         if self._after is not None:
             try:
                 self.root.after_cancel(self._after)
@@ -1544,7 +1757,10 @@ class AutoClipWindow:
         self._finish_close()
 
     def run(self) -> int:
-        self.root.mainloop()
+        try:
+            self.root.mainloop()
+        finally:
+            self.close()
         return 0
 
 

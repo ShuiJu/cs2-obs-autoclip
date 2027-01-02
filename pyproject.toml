@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cs2-obs-autoclip"
-version = "1.3.0"
+version = "1.3.1"
 description = "Event-driven CS2 highlights with OBS Replay Buffer"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -22,7 +22,7 @@ package-dir = {autoclip = "src/autoclip", "autoclip._templates" = "cfg", "autocl
 
 [tool.setuptools.package-data]
 "autoclip._templates" = ["*.tpl"]
-"autoclip.assets" = ["warning.mp3", "replay_sound.lua"]
+"autoclip.assets" = ["autoclip.ico", "warning.mp3", "replay_sound.lua"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

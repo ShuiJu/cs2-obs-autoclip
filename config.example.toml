@@ -49,3 +49,7 @@ bind_to_ecores = true
 eco_qos = false
 cs2_process_name = "cs2.exe"             # CS2 is always checked, even if a custom name is added.
 cs2_poll_interval_sec = 2.0          # Archival only. Minimum 0.5. Only poll while blocked. Unknown detection backs off.
+
+[ui]
+theme = "dark"                       # "dark" or "light". Switch live from the Settings menu.
+tray_icon = false                    # Windows only. Closing the dashboard hides it in the system tray.

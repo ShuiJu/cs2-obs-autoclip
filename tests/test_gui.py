@@ -5,15 +5,17 @@ import os
 from pathlib import Path
 import queue
 import threading
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
 
-from autoclip.config import AppConfig, RulesConfig, load_config
+from autoclip.config import AppConfig, ConfigError, RulesConfig, UiConfig, load_config
 from autoclip.daemon_control import Daemon, EXIT_TIMEOUT
 from autoclip.obs_config_reader import ObsSettings
 from autoclip.service import AutoClipService
+from autoclip.tray import WindowsTray, _TRAY
 from autoclip.gui import (
     AutoClipWindow,
     DaemonController,
@@ -320,7 +322,8 @@ def test_real_window_states_geometry_selection_and_cleanup(tmp_path, monkeypatch
         assert "缓存未开" in window.obs_value_var.get()
         assert "热身" in window.cs2_value_var.get()
         assert window.service_sub_var.get() == "本次已保存 4 段"
-        assert window.service_button.cget("text") == "停止服务"
+        assert window.service_button.cget("text") == "● 停止服务"
+        assert window.ttk.Style(window.root).lookup(window.service_button.cget("style"), "background") == "#C63029"
         assert window.service_button.instate(["!disabled"])
         window._snapshot({"online": True, "status": dict(status, degraded=True, archive_errors=1)})
         assert window.alert.winfo_manager() == "grid" and "重试" in window.alert.cget("text")
@@ -363,7 +366,10 @@ def test_real_window_states_geometry_selection_and_cleanup(tmp_path, monkeypatch
         preferences = window.root.grab_current()
         children = preferences.winfo_children()
         assert sum(isinstance(child, window.ttk.Spinbox) for child in children) == 2
-        assert sum(isinstance(child, window.ttk.Checkbutton) for child in children) == 2
+        checks = [child for child in children if isinstance(child, window.ttk.Checkbutton)]
+        assert len(checks) == 3 and checks[-1].cget("text") == "启用系统托盘图标（关闭窗口时最小化到托盘）"
+        assert checks[-1].instate(["!selected"])
+        checks[-1].invoke()
         mode, sound, key = [child for child in children if isinstance(child, window.ttk.Combobox)]
         assert key.instate(["readonly"]) and key.get().startswith("\\")
         assert "禁用" in key.cget("values") and "F8" in key.cget("values")
@@ -371,7 +377,7 @@ def test_real_window_states_geometry_selection_and_cleanup(tmp_path, monkeypatch
         assert tuple(sound.cget("values")) == ("默认提示音", "Steam 警告音")
         assert (sound.winfo_x(), sound.winfo_width()) == (mode.winfo_x(), mode.winfo_width())
         field = window.ttk.Style(window.root).lookup("TCombobox", "fieldbackground", ("readonly",))
-        assert field == "#202938"
+        assert field == "#0F0F10"
         for combo in (mode, sound, key):
             popdown = window.root.tk.call("ttk::combobox::PopdownWindow", str(combo))
             assert str(window.root.tk.call(f"{popdown}.f.l", "cget", "-background")) == field
@@ -383,12 +389,13 @@ def test_real_window_states_geometry_selection_and_cleanup(tmp_path, monkeypatch
             action, (options, _) = operation.call_args.args[0]
             assert action == "save-preferences" and options["frozen_frame_sound"] == "steam"
             assert options["manual_save_key"] == ""
+            assert options["tray_icon"] is (os.name == "nt")
         for button in (window.service_button, window.settings_button, window.play_button, window.locate_button):
             assert button.winfo_exists()
         assert all(text not in window.root.winfo_toplevel().tk.call("wm", "title", window.root._w) for text in ("GSI", "Launch daemon", "/status"))
     finally:
         window.close()
-        window.root.update()
+        window.root.mainloop()  # complete the deferred destroy before creating another Tcl interpreter
 
 
 def test_preferences_keep_secrets_on_disk_and_change_packaged_startup(tmp_path, monkeypatch):
@@ -397,12 +404,15 @@ def test_preferences_keep_secrets_on_disk_and_change_packaged_startup(tmp_path, 
     monkeypatch.setenv("OBS_WEBSOCKET_PASSWORD", "runtime-only")
     monkeypatch.setattr("sys.frozen", True, raising=False)
     worker = DaemonController(load_config(path), path, queue.Queue())
+    assert worker.config.ui == UiConfig("dark", False)
+    worker._dispatch(("theme", "light"))
+    assert load_config(path).ui == UiConfig("light", False)
     assert worker.config.obs.frozen_frame_sound == "default"
     assert worker.config.rules.manual_save_key == "\\"
     with patch.object(worker, "set_autostart") as change:
         worker._dispatch(("save-preferences", (dict(kills=4, wingman=1, mode="smart", delete=False,
                                                     folder="new clips", frozen_frame_sound="steam",
-                                                    manual_save_key="F8"), True)))
+                                                    manual_save_key="F8", tray_icon=True), True)))
         change.assert_called_once_with(True)
     assert worker.manage_task and worker.config.rules.min_round_kills == 4
     assert worker.config.rules.wingman_min_round_kills == 1 and worker.config.rules.awp_min_kills == 3
@@ -410,11 +420,194 @@ def test_preferences_keep_secrets_on_disk_and_change_packaged_startup(tmp_path, 
     assert not worker.config.output.delete_raw_replay_after_trim
     assert worker.config.obs.frozen_frame_sound == load_config(path).obs.frozen_frame_sound == "steam"
     assert load_config(path).rules.manual_save_key == "F8"
+    assert worker.config.ui == load_config(path).ui == UiConfig("light", True)
+    worker._dispatch(("theme", "dark"))
+    with pytest.raises(ConfigError, match="ui.theme"):
+        worker._dispatch(("theme", "blue"))
+    assert load_config(path).ui == UiConfig("dark", True)
     assert "runtime-only" not in path.read_text() and "disk" in path.read_text()
     with pytest.raises(ValueError, match="frozen_frame_sound"):
         worker._dispatch(("save-preferences", (dict(kills=4, wingman=1, mode="smart", delete=False,
                                                     folder="new clips", frozen_frame_sound="invalid"), None)))
     assert load_config(path).obs.frozen_frame_sound == "steam"
+
+
+def _run_until(root, condition):
+    """Pump a real Tk mainloop, including cross-thread virtual events."""
+    def check():
+        if condition():
+            root.quit()
+        else:
+            root.after(10, check)
+
+    root.after(10, check)
+    timeout = root.after(3000, root.quit)
+    root.mainloop()
+    root.after_cancel(timeout)
+    assert condition()
+
+
+@pytest.mark.skipif(os.name != "nt" and not os.environ.get("DISPLAY"), reason="Tk display unavailable")
+def test_live_theme_switch_preserves_table_and_recolors_status_and_dialogs(tmp_path, monkeypatch):
+    path = tmp_path / "config.toml"
+    path.write_text('[output]\noutput_dir="."')
+    monkeypatch.setattr(DaemonController, "_poll", lambda self: None)
+    window = AutoClipWindow(load_config(path), path)
+    root, table = window.root, window.table
+    try:
+        rows = [(str(i), ("时间", "地图", "原因", "21 秒", "精简垃圾时间")) for i in range(20)]
+        status = dict(obs_connected=True, replay_buffer_active=True, pending_clips=2, clip_deferred=True)
+        window._snapshot(dict(online=True, status=status, rows=rows))
+        root.update()
+        items = table.get_children()
+        table.selection_set(items[8])
+        table.yview_moveto(0.25)
+        root.update()
+        view = table.yview()
+        style = window.ttk.Style(root)
+        menu = window.settings_menu.winfo_children()
+        assert [item.cget("text") if isinstance(item, window.ttk.Button) else "-" for item in menu] == [
+            "偏好设置", "切换浅色主题", "运行诊断", "-", "检测并配置本机", "安装 CS2 GSI", "打开配置目录"]
+        assert root.cget("background") == "#0F0F10"
+        assert str(table.tag_configure("stripe", "background")) == "#141416"
+        window._hover(items[7])
+        window._hover("")
+        assert table.tag_has("stripe", items[7])
+        with patch("autoclip.gui._set_titlebar") as titlebar:
+            window.settings_button.invoke()
+            window.theme_button.invoke()
+            _run_until(root, lambda: window.config.ui.theme == "light")
+            titlebar.assert_called_with(root, False)
+            assert load_config(path).ui.theme == "light" and window.theme_button.cget("text") == "切换深色主题"
+            assert window.table is table and table.selection() == (items[8],) and table.yview() == view
+            assert root.cget("background") == "#F7F6F3"
+            assert window.settings_menu.cget("background") == "#FFFFFF"
+            assert str(window._dots[1].cget("foreground")) == "#3F8A4A"
+            assert style.lookup("Queue.TLabel", "foreground") == "#B7791F"
+            assert str(table.tag_configure("stripe", "background")) == "#F2F0EB"
+            button = window._compact_buttons[items[7]]
+            assert style.lookup(button.cget("style"), "background") == "#F2F0EB"
+            assert style.lookup(button.cget("style"), "foreground") == "#B7791F"
+            window._preferences_dialog("missing")
+            dialog = root.grab_current()
+            titlebar.assert_called_with(dialog, False)
+            assert dialog.cget("background") == "#FFFFFF"
+            assert style.lookup("TCombobox", "fieldbackground", ("readonly",)) == "#F7F6F3"
+            dialog.destroy()
+            window.theme_button.invoke()
+            _run_until(root, lambda: window.config.ui.theme == "dark")
+            titlebar.assert_called_with(root, True)
+            assert load_config(path).ui.theme == "dark"
+            assert str(window._dots[1].cget("foreground")) == "#8DBF8B"
+            assert style.lookup(button.cget("style"), "foreground") == "#E0A24A"
+    finally:
+        window.close()
+        root.mainloop()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Win32 notification area")
+def test_tray_native_messages_pause_and_restore_once_and_exit_without_stopping(tmp_path, monkeypatch):
+    path = tmp_path / "config.toml"
+    path.write_text('[output]\noutput_dir="."\n[ui]\ntray_icon=true')
+    bind_api = WindowsTray._bind_api
+    notifications = Mock(return_value=True)
+
+    def bind_tray(tray):
+        bind_api(tray)
+        # Use a real HWND, icon and HMENU. Keep the test out of the desktop notification area.
+        tray._notify = notifications
+        tray._foreground = Mock()
+        tray._track = Mock(side_effect=[2, 3])
+        tray._append = Mock(wraps=tray._append)
+        tray._post = Mock(wraps=tray._post)
+        tray._destroy_menu = Mock(wraps=tray._destroy_menu)
+
+    monkeypatch.setattr(WindowsTray, "_bind_api", bind_tray)
+    ready = {"obs_connected": True, "replay_buffer_active": True, "ready": True}
+    inspect = Mock(return_value=Daemon("running", ready))
+    monkeypatch.setattr(DaemonController, "inspect", inspect)
+    stop = Mock()
+    monkeypatch.setattr(DaemonController, "stop_service", stop)
+    window = AutoClipWindow(load_config(path), path)
+    root, worker, tray = window.root, window.worker, window._tray
+    try:
+        _run_until(root, lambda: window._daemon_state == "running")
+        hwnd = tray._data.hWnd
+        assert tray._data.hIcon == tray._icons["ready"]
+        for status in (dict(ready, pending_clips=1), dict(ready, degraded=True), dict(ready, replay_buffer_active=False)):
+            window._snapshot(dict(online=True, status=status))
+            assert tray._data.hIcon == tray._icons["attention"]
+        tray._window_proc(hwnd, tray._taskbar, 0, 0)
+        assert notifications.call_args.args[0] == 0  # NIM_ADD after TaskbarCreated
+        root.tk.call(root.protocol("WM_DELETE_WINDOW"))
+        assert root.state() == "withdrawn" and worker.paused.is_set() and window._after is None
+        assert tray._post(hwnd, _TRAY, 1, 0x205)  # WM_RBUTTONUP, select stop
+        _run_until(root, lambda: tray._state == "absent" and not tray._busy)
+        assert tray._data.hIcon == tray._icons["off"]
+        assert [call.args[3] for call in tray._append.call_args_list] == ["显示主窗口", "停止服务", None, "退出 AutoClip"]
+        tray._foreground.assert_called_once_with(hwnd)
+        tray._post.assert_called_with(hwnd, 0, 0, 0)
+        assert worker.paused.is_set() and window._after is None
+        inspect.assert_called_once()
+        assert tray._post(hwnd, _TRAY, 1, 0x202) and tray._post(hwnd, _TRAY, 1, 0x203)
+        _run_until(root, lambda: window._daemon_state == "running" and worker.commands.empty())
+        assert root.state() == "normal" and not worker.paused.is_set() and inspect.call_count == 2
+        window._request_close()
+        assert tray._post(hwnd, _TRAY, 1, 0x205)  # choose exit while running
+        root.after(3000, root.quit)
+        root.mainloop()
+        assert window._destroyed and not worker.is_alive() and not tray._data.hWnd
+        assert notifications.call_args.args[0] == 2 and tray._destroy_menu.call_count == 2
+        stop.assert_called_once()
+    finally:
+        window.close()
+        root.mainloop()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Win32 notification area")
+def test_tray_disable_and_failed_add_release_native_resources(tmp_path, monkeypatch):
+    bind_api = WindowsTray._bind_api
+    trays = []
+
+    def bind_tray(tray):
+        bind_api(tray)
+        trays.append(tray)
+        tray._notify = Mock(return_value=len(trays) == 1)
+        for name in ("_delete", "_destroy_icon", "_destroy", "_unregister"):
+            setattr(tray, name, Mock(wraps=getattr(tray, name)))
+
+    monkeypatch.setattr(WindowsTray, "_bind_api", bind_tray)
+    monkeypatch.setattr(DaemonController, "_poll", lambda self: None)
+    config = AppConfig()
+    enabled = replace(config, ui=UiConfig(tray_icon=True))
+    window = AutoClipWindow(config, tmp_path / "config.toml")
+    try:
+        assert window._tray is None
+        window._apply_config(enabled)
+        tray = window._tray
+        tray._track = Mock(return_value=0)
+        tray._foreground = Mock()
+        tray._append = Mock(wraps=tray._append)
+        tray.update("absent", False, False)
+        tray._menu(tray._data.hWnd)
+        assert tray._append.call_args_list[1].args[3] == "启动服务"
+        window._apply_config(config)
+        assert window._tray is None and window.worker.wake_ui is None
+        assert tray._notify.call_args.args[0] == 2
+        window._apply_config(enabled)
+        assert window._tray is None and "托盘不可用" in window._error
+        assert len(trays) == 2
+        for tray in trays:
+            tray.close()  # idempotent on both the normal and failed paths
+            assert tray._delete.call_count == 2 and tray._destroy_icon.call_count == 3
+            tray._destroy.assert_called_once()
+            tray._unregister.assert_called_once()
+            assert not tray._icons and not tray._callback
+        window._request_close()
+        assert window._destroyed
+    finally:
+        window.close()
+        window.root.mainloop()
 
 
 @pytest.mark.parametrize("success", [True, False])
@@ -485,4 +678,4 @@ def test_compaction_buttons_follow_scrolling_and_isolate_playback(tmp_path, monk
         assert not button.winfo_exists() and window._compact_buttons[last].instate(["!disabled"])
     finally:
         window.close()
-        window.root.update()
+        window.root.mainloop()

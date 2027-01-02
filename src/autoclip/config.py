@@ -87,6 +87,16 @@ class SystemConfig:
 
 
 @dataclass(frozen=True)
+class UiConfig:
+    theme: str = "dark"
+    tray_icon: bool = False
+
+    def __post_init__(self) -> None:
+        if self.theme not in ("dark", "light"):
+            raise ConfigError("ui.theme must be dark or light")
+
+
+@dataclass(frozen=True)
 class AppConfig:
     gsi: GsiConfig = field(default_factory=GsiConfig)
     obs: ObsConfig = field(default_factory=ObsConfig)
@@ -94,6 +104,7 @@ class AppConfig:
     timing: TimingConfig = field(default_factory=TimingConfig)
     output: OutputConfig = field(default_factory=OutputConfig)
     system: SystemConfig = field(default_factory=SystemConfig)
+    ui: UiConfig = field(default_factory=UiConfig)
 
 
 class ConfigError(ValueError):
@@ -249,8 +260,17 @@ def write_config(path: Path, config: AppConfig) -> None:
         Path(temporary).unlink(missing_ok=True)
 
 
+def save_theme(path: Path, theme: str) -> UiConfig:
+    """Persist only the dashboard preference, without serializing runtime settings."""
+    disk = _load(path)
+    ui = replace(disk.ui, theme=theme)
+    write_config(path, replace(disk, ui=ui))
+    return ui
+
+
 def save_preferences(path: Path, *, kills: int, wingman: int, mode: str, delete: bool, folder: str,
-                     frozen_frame_sound: str | None = None, manual_save_key: str | None = None) -> AppConfig:
+                     frozen_frame_sound: str | None = None, manual_save_key: str | None = None,
+                     tray_icon: bool | None = None) -> AppConfig:
     """Apply just the editable fields to the latest disk copy, never runtime secrets."""
     disk = _load(path)
     if min(kills, wingman) < 1 or mode not in {"none", "full_round", "kills_window", "smart"}:
@@ -265,7 +285,8 @@ def save_preferences(path: Path, *, kills: int, wingman: int, mode: str, delete:
         rules = replace(rules, manual_save_key=manual_save_key)
     output = replace(disk.output, trim_mode=mode, delete_raw_replay_after_trim=delete, output_dir=destination)
     obs = disk.obs if frozen_frame_sound is None else replace(disk.obs, frozen_frame_sound=frozen_frame_sound)
-    write_config(path, replace(disk, rules=rules, output=output, obs=obs))
+    ui = disk.ui if tray_icon is None else replace(disk.ui, tray_icon=tray_icon)
+    write_config(path, replace(disk, rules=rules, output=output, obs=obs, ui=ui))
     return load_config(path)
 
 
